@@ -1,0 +1,19 @@
+name: Feature Request
+description: Suggest an improvement or new capability for Netorious
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: Describe what problem this would solve.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: How should it work while keeping Netorious fast and minimal?
+    validations:
+      required: true

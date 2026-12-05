@@ -1,0 +1,37 @@
+# Compiled binaries & build outputs (distributed via GitHub Releases)
+*.exe
+*.dll
+*.pdb
+*.obj
+dist/
+release/
+build/
+
+# Release archives
+*.zip
+*.7z
+SHA256SUMS.txt
+
+# Logs & Diagnostics output
+*.log
+*.old
+Diag-Net.txt
+
+# Temporary benchmark / test artifacts
+_bench*
+_prof*
+_test*
+
+# Playwright MCP
+.playwright-mcp/
+
+# Windows
+Thumbs.db
+desktop.ini
+*.lnk
+
+# IDEs & Editors
+.vs/
+.vscode/
+*.user
+*.suo

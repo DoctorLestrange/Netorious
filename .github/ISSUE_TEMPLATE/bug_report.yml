@@ -1,0 +1,42 @@
+name: Bug Report
+description: Report a bug or routing issue in Netorious
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the issue and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Launch Netorious.exe
+        2. Click ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Netorious version
+      placeholder: v0.1.0
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Windows version
+      placeholder: Windows 11 24H2 / Windows 10 22H2
+    validations:
+      required: true
+  - type: textarea
+    id: diag
+    attributes:
+      label: Diag-Net.txt output (optional)
+      description: If this is a routing/metric issue, run `Diag-Net.ps1` and paste the output here (remove public IPs if desired).
+      render: text

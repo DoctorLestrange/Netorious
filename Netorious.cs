@@ -1,0 +1,2456 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Text;
+using System.Globalization;
+using System.IO;
+using System.Management;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+[assembly: AssemblyTitle("Netorious")]
+[assembly: AssemblyDescription("Netorious - Network Adapter Priority Switcher")]
+[assembly: AssemblyProduct("Netorious")]
+[assembly: AssemblyCompany("DoctorLestrange")]
+[assembly: AssemblyCopyright("Copyright (c) 2026 DoctorLestrange")]
+[assembly: AssemblyVersion("0.1.0.0")]
+[assembly: AssemblyFileVersion("0.1.0.0")]
+[assembly: AssemblyInformationalVersion("0.1.0")]
+
+namespace Netorious
+{
+    #region Models & Native Interop
+
+    internal enum SwitchMode
+    {
+        Left,
+        Right,
+        Auto
+    }
+
+    internal enum NetHealth
+    {
+        NoLink,
+        Checking,
+        Online,
+        Slow,
+        Offline
+    }
+
+    internal sealed class AdapterInfo
+    {
+        public string Name;
+        public string Guid;
+        public string Description;
+        public string ShortLabel;
+        public bool IsUp;
+        public bool IsWifi;
+        public bool IsWired;
+        public uint IfIndex;
+
+        public override string ToString()
+        {
+            return string.IsNullOrEmpty(ShortLabel) ? Name : string.Format("{0} ({1})", Name, ShortLabel);
+        }
+    }
+
+    internal sealed class AdapterStatus
+    {
+        public NetHealth Health = NetHealth.NoLink;
+        public string IpAddress = string.Empty;
+        public int? LatencyMs = null;
+        public long? RxBytes = null;
+        public long? TxBytes = null;
+    }
+
+    internal sealed class MetricSnapshot
+    {
+        public bool Present;
+        public int Metric;
+        public bool Auto;
+    }
+
+    internal sealed class AppConfig
+    {
+        public string LeftAlias = string.Empty;
+        public string RightAlias = string.Empty;
+        public int HighMetric = 25;
+        public int LowMetric = 9999;
+        public string ActiveSide = "Left"; // Left | Right | Auto
+        public bool Autostart = false;
+    }
+
+    internal static class NativeMethods
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        public struct NET_LUID { public ulong Value; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MIB_IPINTERFACE_ROW
+        {
+            public ushort Family;
+            public NET_LUID InterfaceLuid;
+            public uint InterfaceIndex;
+            public uint MaxReassemblySize;
+            public ulong InterfaceIdentifier;
+            public uint MinRouterAdvertisementInterval;
+            public uint MaxRouterAdvertisementInterval;
+            public byte AdvertisingEnabled;
+            public byte ForwardingEnabled;
+            public byte WeakHostSend;
+            public byte WeakHostReceive;
+            public byte UseAutomaticMetric;
+            public byte UseNeighborUnreachabilityDetection;
+            public byte ManagedAddressConfigurationSupported;
+            public byte OtherStatefulConfigurationSupported;
+            public byte AdvertiseDefaultRoute;
+            public int RouterDiscoveryBehavior;
+            public uint DadTransmits;
+            public uint BaseReachableTime;
+            public uint RetransmitTime;
+            public uint PathMtuDiscoveryTimeout;
+            public int LinkLocalAddressBehavior;
+            public uint LinkLocalAddressTimeout;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)]
+            public uint[] ZoneIndices;
+            public uint SitePrefixLength;
+            public uint Metric;
+            public uint NlMtu;
+            public byte Connected;
+            public byte SupportsWakeUpPatterns;
+            public byte SupportsNeighborDiscovery;
+            public byte SupportsRouterDiscovery;
+            public uint ReachableTime;
+            public int TransmitOffload;
+            public int ReceiveOffload;
+            public byte DisableDefaultRoutes;
+        }
+
+        public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("iphlpapi.dll")] public static extern void InitializeIpInterfaceEntry(ref MIB_IPINTERFACE_ROW row);
+        [DllImport("iphlpapi.dll")] public static extern uint GetIpInterfaceEntry(ref MIB_IPINTERFACE_ROW row);
+        [DllImport("iphlpapi.dll")] public static extern uint SetIpInterfaceEntry(ref MIB_IPINTERFACE_ROW row);
+        [DllImport("iphlpapi.dll")] public static extern uint FlushIpPathTable(ushort family);
+        [DllImport("dnsapi.dll")]   public static extern bool DnsFlushResolverCache();
+        [DllImport("dwmapi.dll")]   public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+        [DllImport("user32.dll")]   static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lp);
+        [DllImport("user32.dll")]   static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+        [DllImport("user32.dll")]   static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+        [DllImport("user32.dll")]   static extern bool IsWindowVisible(IntPtr h);
+        [DllImport("user32.dll")]   static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+        [DllImport("user32.dll")]   public static extern bool SetForegroundWindow(IntPtr h);
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        public static extern uint ExtractIconEx(string lpszFile, int nIconIndex, out IntPtr phiconLarge, out IntPtr phiconSmall, uint nIcons);
+        [DllImport("user32.dll")]   public static extern bool DestroyIcon(IntPtr hIcon);
+
+        public static IntPtr FindDialogByTitle(string fragment, int excludePid)
+        {
+            if (string.IsNullOrEmpty(fragment)) return IntPtr.Zero;
+            IntPtr found = IntPtr.Zero;
+            EnumWindows(delegate(IntPtr h, IntPtr lp)
+            {
+                if (!IsWindowVisible(h)) return true;
+                uint pid = 0;
+                GetWindowThreadProcessId(h, out pid);
+                if ((int)pid == excludePid) return true;
+
+                StringBuilder cls = new StringBuilder(64);
+                GetClassName(h, cls, 64);
+                if (!string.Equals(cls.ToString(), "#32770", StringComparison.Ordinal)) return true;
+
+                StringBuilder sb = new StringBuilder(512);
+                GetWindowText(h, sb, 512);
+                if (sb.ToString().IndexOf(fragment, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    found = h;
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+            return found;
+        }
+    }
+
+    #endregion
+
+    #region Configuration & Autostart
+
+    internal static class ConfigStore
+    {
+        private static readonly object SaveLock = new object();
+        private static readonly string AppDataDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Netorious");
+        private static readonly string LegacyAppDataDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LANSwitcher");
+        private static readonly string IniPath = Path.Combine(AppDataDir, "config.ini");
+        private static readonly string JsonPath = Path.Combine(AppDataDir, "config.json");
+        private static readonly string LegacyJsonPath = Path.Combine(LegacyAppDataDir, "config.json");
+
+        public static AppConfig Load()
+        {
+            AppConfig cfg = new AppConfig();
+            try
+            {
+                if (File.Exists(IniPath))
+                {
+                    foreach (string rawLine in File.ReadAllLines(IniPath, Encoding.UTF8))
+                    {
+                        string line = rawLine.Trim();
+                        if (line.Length == 0 || line.StartsWith("#")) continue;
+                        int eq = line.IndexOf('=');
+                        if (eq <= 0) continue;
+                        string key = line.Substring(0, eq).Trim();
+                        string val = line.Substring(eq + 1).Trim();
+                        switch (key)
+                        {
+                            case "LeftAlias":  cfg.LeftAlias = val; break;
+                            case "RightAlias": cfg.RightAlias = val; break;
+                            case "HighMetric":
+                                int hi;
+                                if (int.TryParse(val, out hi) && hi >= 1) cfg.HighMetric = hi;
+                                break;
+                            case "LowMetric":
+                                int lo;
+                                if (int.TryParse(val, out lo) && lo >= 2) cfg.LowMetric = lo;
+                                break;
+                            case "ActiveSide": cfg.ActiveSide = val; break;
+                            case "Autostart":
+                                bool autoVal;
+                                if (bool.TryParse(val, out autoVal)) cfg.Autostart = autoVal;
+                                break;
+                        }
+                    }
+                }
+                else
+                {
+                    string srcJson = File.Exists(JsonPath) ? JsonPath : (File.Exists(LegacyJsonPath) ? LegacyJsonPath : null);
+                    if (srcJson != null)
+                    {
+                        JavaScriptSerializer ser = new JavaScriptSerializer();
+                        Dictionary<string, object> map = ser.Deserialize<Dictionary<string, object>>(
+                            File.ReadAllText(srcJson, Encoding.UTF8));
+                        if (map != null)
+                        {
+                            if (map.ContainsKey("LeftAlias") && map["LeftAlias"] != null) cfg.LeftAlias = map["LeftAlias"].ToString();
+                            if (map.ContainsKey("RightAlias") && map["RightAlias"] != null) cfg.RightAlias = map["RightAlias"].ToString();
+                            if (map.ContainsKey("HighMetric"))
+                            {
+                                int hi = Convert.ToInt32(map["HighMetric"]);
+                                if (hi >= 1) cfg.HighMetric = hi;
+                            }
+                            if (map.ContainsKey("LowMetric"))
+                            {
+                                int lo = Convert.ToInt32(map["LowMetric"]);
+                                if (lo >= 2) cfg.LowMetric = lo;
+                            }
+                            if (map.ContainsKey("ActiveSide") && map["ActiveSide"] != null)
+                            {
+                                cfg.ActiveSide = map["ActiveSide"].ToString();
+                            }
+                            else if (map.ContainsKey("ActiveAlias") && map["ActiveAlias"] != null)
+                            {
+                                string aa = map["ActiveAlias"].ToString();
+                                if (string.Equals(aa, "Auto", StringComparison.OrdinalIgnoreCase)) cfg.ActiveSide = "Auto";
+                                else if (!string.IsNullOrEmpty(cfg.RightAlias) && string.Equals(aa, cfg.RightAlias, StringComparison.OrdinalIgnoreCase)) cfg.ActiveSide = "Right";
+                                else cfg.ActiveSide = "Left";
+                            }
+                            if (map.ContainsKey("Autostart") && map["Autostart"] != null)
+                            {
+                                cfg.Autostart = Convert.ToBoolean(map["Autostart"]);
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            if (cfg.HighMetric < 1) cfg.HighMetric = 25;
+            if (cfg.LowMetric <= cfg.HighMetric) cfg.LowMetric = Math.Max(cfg.HighMetric + 1, 9999);
+            if (cfg.ActiveSide != "Left" && cfg.ActiveSide != "Right" && cfg.ActiveSide != "Auto")
+            {
+                cfg.ActiveSide = "Left";
+            }
+            return cfg;
+        }
+
+        public static AppConfig Snapshot(AppConfig cfg)
+        {
+            return new AppConfig
+            {
+                LeftAlias = cfg.LeftAlias,
+                RightAlias = cfg.RightAlias,
+                HighMetric = cfg.HighMetric,
+                LowMetric = cfg.LowMetric,
+                ActiveSide = cfg.ActiveSide,
+                Autostart = cfg.Autostart
+            };
+        }
+
+        public static void Save(AppConfig cfg)
+        {
+            lock (SaveLock)
+            {
+                try
+                {
+                    if (!Directory.Exists(AppDataDir)) Directory.CreateDirectory(AppDataDir);
+                    StringBuilder sb = new StringBuilder();
+                    sb.AppendLine("LeftAlias=" + (cfg.LeftAlias ?? string.Empty));
+                    sb.AppendLine("RightAlias=" + (cfg.RightAlias ?? string.Empty));
+                    sb.AppendLine("HighMetric=" + cfg.HighMetric);
+                    sb.AppendLine("LowMetric=" + cfg.LowMetric);
+                    sb.AppendLine("ActiveSide=" + cfg.ActiveSide);
+                    sb.AppendLine("Autostart=" + cfg.Autostart);
+
+                    string tmp = IniPath + ".tmp." + Thread.CurrentThread.ManagedThreadId;
+                    File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
+                    if (File.Exists(IniPath))
+                    {
+                        try { File.Replace(tmp, IniPath, null); }
+                        catch
+                        {
+                            File.Delete(IniPath);
+                            File.Move(tmp, IniPath);
+                        }
+                    }
+                    else
+                    {
+                        File.Move(tmp, IniPath);
+                    }
+                }
+                catch { }
+            }
+        }
+    }
+
+    internal static class AutostartManager
+    {
+        private const string TaskName = "Netorious Autostart";
+        private const string LegacyTaskName = "LAN Switcher Autostart";
+
+        private static object ConnectRootFolder()
+        {
+            Type schedType = Type.GetTypeFromProgID("Schedule.Service");
+            if (schedType == null) return null;
+            dynamic sched = Activator.CreateInstance(schedType);
+            sched.Connect();
+            return sched.GetFolder("\\");
+        }
+
+        public static bool IsEnabled(bool syncIfStale)
+        {
+            try
+            {
+                dynamic folder = ConnectRootFolder();
+                if (folder == null) return false;
+                dynamic task = null;
+                try { task = folder.GetTask(TaskName); } catch { }
+                if (task == null)
+                {
+                    if (syncIfStale)
+                    {
+                        dynamic oldTask = null;
+                        try { oldTask = folder.GetTask(LegacyTaskName); } catch { }
+                        if (oldTask != null) return SetEnabled(true);
+                    }
+                    return false;
+                }
+
+                bool taskEnabled = true;
+                try { taskEnabled = Convert.ToBoolean(task.Enabled); } catch { }
+                if (!taskEnabled) return false;
+
+                string exePath = Application.ExecutablePath;
+                string identity = WindowsIdentity.GetCurrent().Name;
+                dynamic def = task.Definition;
+                bool okLevel = false;
+                try { okLevel = (Convert.ToInt32(def.Principal.RunLevel) == 1); } catch { }
+                bool okPath = false;
+                foreach (dynamic act in def.Actions)
+                {
+                    string p = Convert.ToString(act.Path ?? string.Empty);
+                    string a = Convert.ToString(act.Arguments ?? string.Empty);
+                    if (string.Equals(p, exePath, StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(a))
+                    {
+                        okPath = true;
+                        break;
+                    }
+                }
+                bool okUser = false;
+                foreach (dynamic trig in def.Triggers)
+                {
+                    if (Convert.ToInt32(trig.Type) == 9)
+                    {
+                        string uid = Convert.ToString(trig.UserId ?? string.Empty);
+                        if (string.Equals(uid, identity, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(uid, Environment.UserDomainName + "\\" + Environment.UserName, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(uid, Environment.UserName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            okUser = true;
+                            break;
+                        }
+                    }
+                }
+                if (okLevel && okPath && okUser) return true;
+                if (syncIfStale) return SetEnabled(true);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool SetEnabled(bool enabled)
+        {
+            try
+            {
+                Type schedType = Type.GetTypeFromProgID("Schedule.Service");
+                if (schedType == null) return false;
+                dynamic sched = Activator.CreateInstance(schedType);
+                sched.Connect();
+                dynamic folder = sched.GetFolder("\\");
+
+                if (!enabled)
+                {
+                    try { folder.DeleteTask(TaskName, 0); } catch { }
+                    try { folder.DeleteTask(LegacyTaskName, 0); } catch { }
+                    return true;
+                }
+
+                string exePath = Application.ExecutablePath;
+                string identity = WindowsIdentity.GetCurrent().Name;
+                dynamic td = sched.NewTask(0);
+                td.Principal.UserId = identity;
+                td.Principal.LogonType = 3; // TASK_LOGON_INTERACTIVE_TOKEN
+                td.Principal.RunLevel = 1;  // TASK_RUNLEVEL_HIGHEST
+                td.Settings.DisallowStartIfOnBatteries = false;
+                td.Settings.StopIfGoingOnBatteries = false;
+                td.Settings.StartWhenAvailable = true;
+                td.Settings.ExecutionTimeLimit = "PT0S";
+                dynamic trig = td.Triggers.Create(9); // TASK_TRIGGER_LOGON
+                trig.UserId = identity;
+                dynamic act = td.Actions.Create(0); // TASK_ACTION_EXEC
+                act.Path = exePath;
+                folder.RegisterTaskDefinition(TaskName, td, 6, null, null, 3);
+                try { folder.DeleteTask(LegacyTaskName, 0); } catch { }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+    }
+
+    #endregion
+
+    #region Network Engine
+
+    internal static class NetworkEngine
+    {
+        public static string BuildShortLabel(string desc, bool isWifi, string fallback)
+        {
+            if (string.IsNullOrWhiteSpace(desc)) return fallback;
+            string[] tokens = Regex.Split(desc.Trim(), @"\s+");
+            string vendor = tokens.Length > 0
+                ? Regex.Replace(tokens[0], @"\(R\)|\(TM\)|,", string.Empty, RegexOptions.IgnoreCase).Trim()
+                : string.Empty;
+
+            if (isWifi || Regex.IsMatch(desc, @"Wi-?Fi|Wireless|802\.11|\bAX\d|\bAC\b", RegexOptions.IgnoreCase))
+            {
+                return string.IsNullOrEmpty(vendor) ? "Wi-Fi" : (vendor + " Wi-Fi");
+            }
+
+            string speed = string.Empty;
+            Match mGb = Regex.Match(desc, @"(\d+(\.\d+)?\s*Gb(E|ps)?)", RegexOptions.IgnoreCase);
+            if (mGb.Success)
+            {
+                speed = Regex.Replace(mGb.Groups[1].Value, @"\s+", string.Empty);
+            }
+            else if (desc.IndexOf("Gigabit", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                speed = "1G";
+            }
+            else
+            {
+                Match mMb = Regex.Match(desc, @"(\d+)\s*Mb", RegexOptions.IgnoreCase);
+                if (mMb.Success) speed = mMb.Groups[1].Value + "M";
+            }
+
+            string label = (vendor + " " + speed).Trim();
+            if (string.IsNullOrEmpty(label))
+            {
+                label = desc.Length > 18 ? desc.Substring(0, 18) : desc;
+            }
+            return label;
+        }
+
+        public static List<AdapterInfo> GetPhysicalAdapters()
+        {
+            Dictionary<string, int> physMedia = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                using (RegistryKey cls = Registry.LocalMachine.OpenSubKey(
+                    @"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}"))
+                {
+                    if (cls != null)
+                    {
+                        foreach (string sub in cls.GetSubKeyNames())
+                        {
+                            try
+                            {
+                                using (RegistryKey sk = cls.OpenSubKey(sub))
+                                {
+                                    if (sk == null) continue;
+                                    object idObj = sk.GetValue("NetCfgInstanceId");
+                                    object chObj = sk.GetValue("Characteristics");
+                                    if (idObj == null || chObj == null) continue;
+                                    int ch = Convert.ToInt32(chObj);
+                                    if ((ch & 4) == 4) // NCF_PHYSICAL
+                                    {
+                                        int mt = 0;
+                                        object mtObj = sk.GetValue("*PhysicalMediaType");
+                                        if (mtObj != null) int.TryParse(mtObj.ToString(), out mt);
+                                        physMedia[idObj.ToString()] = mt;
+                                    }
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            List<AdapterInfo> result = new List<AdapterInfo>();
+            foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                int mt;
+                if (!physMedia.TryGetValue(nic.Id, out mt)) continue;
+                uint idx = 0;
+                try
+                {
+                    IPInterfaceProperties props = nic.GetIPProperties();
+                    if (nic.Supports(NetworkInterfaceComponent.IPv4))
+                    {
+                        idx = (uint)props.GetIPv4Properties().Index;
+                    }
+                    else if (nic.Supports(NetworkInterfaceComponent.IPv6))
+                    {
+                        idx = (uint)props.GetIPv6Properties().Index;
+                    }
+                }
+                catch { }
+
+                string desc = nic.Description ?? string.Empty;
+                bool isWifi = (nic.NetworkInterfaceType == NetworkInterfaceType.Wireless80211) ||
+                              (mt == 9) ||
+                              Regex.IsMatch(desc, @"Wi-?Fi|Wireless|802\.11", RegexOptions.IgnoreCase);
+                bool isWired = !isWifi && (nic.NetworkInterfaceType == NetworkInterfaceType.Ethernet ||
+                                           nic.NetworkInterfaceType == NetworkInterfaceType.GigabitEthernet ||
+                                           nic.NetworkInterfaceType == NetworkInterfaceType.FastEthernetT ||
+                                           mt == 14 ||
+                                           desc.IndexOf("Ethernet", StringComparison.OrdinalIgnoreCase) >= 0);
+
+                result.Add(new AdapterInfo
+                {
+                    Name = nic.Name,
+                    Guid = nic.Id,
+                    Description = desc,
+                    ShortLabel = BuildShortLabel(desc, isWifi, nic.Name),
+                    IsUp = (nic.OperationalStatus == OperationalStatus.Up),
+                    IsWifi = isWifi,
+                    IsWired = isWired,
+                    IfIndex = idx
+                });
+            }
+
+            // Fallback via WMI if fewer than 2 active physical adapters (e.g. one disabled in ncpa.cpl)
+            if (result.Count < 2)
+            {
+                try
+                {
+                    HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (AdapterInfo a in result) seen.Add(a.Name);
+
+                    using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
+                        @"\\.\root\StandardCimv2",
+                        "SELECT Name, InterfaceGuid, InterfaceDescription, InterfaceIndex, PhysicalMediaType, State FROM MSFT_NetAdapter WHERE HardwareInterface = True"))
+                    {
+                        foreach (ManagementObject mo in searcher.Get())
+                        {
+                            string name = Convert.ToString(mo["Name"] ?? string.Empty);
+                            if (string.IsNullOrEmpty(name) || seen.Contains(name)) continue;
+                            string desc = Convert.ToString(mo["InterfaceDescription"] ?? string.Empty);
+                            uint ifIdx = mo["InterfaceIndex"] != null ? Convert.ToUInt32(mo["InterfaceIndex"]) : 0;
+                            string guid = Convert.ToString(mo["InterfaceGuid"] ?? string.Empty);
+                            bool isWifi = Regex.IsMatch(desc, @"Wi-?Fi|Wireless|802\.11", RegexOptions.IgnoreCase);
+                            result.Add(new AdapterInfo
+                            {
+                                Name = name,
+                                Guid = guid,
+                                Description = desc,
+                                ShortLabel = BuildShortLabel(desc, isWifi, name),
+                                IsUp = false,
+                                IsWifi = isWifi,
+                                IsWired = !isWifi,
+                                IfIndex = ifIdx
+                            });
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            result.Sort(delegate(AdapterInfo a, AdapterInfo b)
+            {
+                int upCmp = b.IsUp.CompareTo(a.IsUp);
+                if (upCmp != 0) return upCmp;
+                int wiredCmp = b.IsWired.CompareTo(a.IsWired);
+                if (wiredCmp != 0) return wiredCmp;
+                return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+            });
+            return result;
+        }
+
+        public static MetricSnapshot ReadInterfaceMetric(uint ifIndex)
+        {
+            MetricSnapshot snap = new MetricSnapshot();
+            if (ifIndex == 0) return snap;
+
+            bool hasV4 = false, hasV6 = false;
+            uint m4 = 0, m6 = 0;
+            bool a4 = true, a6 = true;
+
+            NativeMethods.MIB_IPINTERFACE_ROW r4 = new NativeMethods.MIB_IPINTERFACE_ROW();
+            NativeMethods.InitializeIpInterfaceEntry(ref r4);
+            r4.Family = 2; // AF_INET
+            r4.InterfaceIndex = ifIndex;
+            if (NativeMethods.GetIpInterfaceEntry(ref r4) == 0)
+            {
+                hasV4 = true;
+                m4 = r4.Metric;
+                a4 = (r4.UseAutomaticMetric != 0);
+            }
+
+            NativeMethods.MIB_IPINTERFACE_ROW r6 = new NativeMethods.MIB_IPINTERFACE_ROW();
+            NativeMethods.InitializeIpInterfaceEntry(ref r6);
+            r6.Family = 23; // AF_INET6
+            r6.InterfaceIndex = ifIndex;
+            if (NativeMethods.GetIpInterfaceEntry(ref r6) == 0)
+            {
+                hasV6 = true;
+                m6 = r6.Metric;
+                a6 = (r6.UseAutomaticMetric != 0);
+            }
+
+            if (!hasV4 && !hasV6) return snap;
+            snap.Present = true;
+            snap.Metric = hasV4 ? (int)m4 : (int)m6;
+            snap.Auto = (!hasV4 || a4) && (!hasV6 || a6);
+            return snap;
+        }
+
+        public static void ApplyMetric(uint ifIndex, int metric)
+        {
+            if (ifIndex == 0) throw new InvalidOperationException("Adapter interface index is unavailable (adapter may be disabled).");
+            bool updated = false;
+            Exception lastErr = null;
+
+            try
+            {
+                using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
+                    @"\\.\root\StandardCimv2",
+                    "SELECT * FROM MSFT_NetIPInterface WHERE InterfaceIndex = " + ifIndex))
+                {
+                    PutOptions opts = new PutOptions { Type = PutType.UpdateOnly };
+                    foreach (ManagementObject obj in searcher.Get())
+                    {
+                        try
+                        {
+                            obj["AutomaticMetric"] = (byte)0;
+                            obj["InterfaceMetric"] = (uint)metric;
+                            obj.Put(opts);
+                            updated = true;
+                        }
+                        catch (Exception ex) { lastErr = ex; }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                lastErr = ex;
+            }
+
+            if (!updated)
+            {
+                // Fallback via iphlpapi SetIpInterfaceEntry (IPv4/IPv6)
+                foreach (ushort family in new ushort[] { 2, 23 })
+                {
+                    NativeMethods.MIB_IPINTERFACE_ROW row = new NativeMethods.MIB_IPINTERFACE_ROW();
+                    NativeMethods.InitializeIpInterfaceEntry(ref row);
+                    row.Family = family;
+                    row.InterfaceIndex = ifIndex;
+                    if (NativeMethods.GetIpInterfaceEntry(ref row) == 0)
+                    {
+                        row.UseAutomaticMetric = 0;
+                        row.Metric = (uint)metric;
+                        if (family == 2 && row.SitePrefixLength > 32) row.SitePrefixLength = 0;
+                        if (family == 23 && row.SitePrefixLength > 128) row.SitePrefixLength = 0;
+                        uint rc = NativeMethods.SetIpInterfaceEntry(ref row);
+                        if (rc == 0) updated = true;
+                    }
+                }
+            }
+
+            if (!updated)
+            {
+                throw lastErr ?? new InvalidOperationException("Failed to set metric on interface index " + ifIndex);
+            }
+        }
+
+        public static void RestoreAutoMetric(uint ifIndex)
+        {
+            if (ifIndex == 0) throw new InvalidOperationException("Adapter interface index is unavailable (adapter may be disabled).");
+            bool updated = false;
+            Exception lastErr = null;
+
+            try
+            {
+                using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
+                    @"\\.\root\StandardCimv2",
+                    "SELECT * FROM MSFT_NetIPInterface WHERE InterfaceIndex = " + ifIndex))
+                {
+                    PutOptions opts = new PutOptions { Type = PutType.UpdateOnly };
+                    foreach (ManagementObject obj in searcher.Get())
+                    {
+                        try
+                        {
+                            obj["AutomaticMetric"] = (byte)1;
+                            obj.Put(opts);
+                            updated = true;
+                        }
+                        catch (Exception ex) { lastErr = ex; }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                lastErr = ex;
+            }
+
+            if (!updated)
+            {
+                foreach (ushort family in new ushort[] { 2, 23 })
+                {
+                    NativeMethods.MIB_IPINTERFACE_ROW row = new NativeMethods.MIB_IPINTERFACE_ROW();
+                    NativeMethods.InitializeIpInterfaceEntry(ref row);
+                    row.Family = family;
+                    row.InterfaceIndex = ifIndex;
+                    if (NativeMethods.GetIpInterfaceEntry(ref row) == 0)
+                    {
+                        row.UseAutomaticMetric = 1;
+                        row.Metric = 0;
+                        if (family == 2 && row.SitePrefixLength > 32) row.SitePrefixLength = 0;
+                        if (family == 23 && row.SitePrefixLength > 128) row.SitePrefixLength = 0;
+                        if (NativeMethods.SetIpInterfaceEntry(ref row) == 0) updated = true;
+                    }
+                }
+            }
+
+            if (!updated)
+            {
+                throw lastErr ?? new InvalidOperationException("Failed to restore automatic metric on interface index " + ifIndex);
+            }
+        }
+
+        public static void FlushCaches()
+        {
+            try { NativeMethods.DnsFlushResolverCache(); } catch { }
+            try { NativeMethods.FlushIpPathTable(0); } catch { }
+        }
+
+        public static AdapterStatus ProbeAdapter(string alias, NetworkInterface[] allNics)
+        {
+            AdapterStatus st = new AdapterStatus();
+            if (string.IsNullOrEmpty(alias) || allNics == null) return st;
+
+            NetworkInterface nic = null;
+            foreach (NetworkInterface n in allNics)
+            {
+                if (string.Equals(n.Name, alias, StringComparison.OrdinalIgnoreCase) &&
+                    n.OperationalStatus == OperationalStatus.Up)
+                {
+                    nic = n;
+                    break;
+                }
+            }
+            if (nic == null) return st;
+
+            try
+            {
+                IPInterfaceStatistics stats = nic.GetIPStatistics();
+                st.RxBytes = stats.BytesReceived;
+                st.TxBytes = stats.BytesSent;
+            }
+            catch { }
+
+            string ipv4 = null;
+            try
+            {
+                foreach (UnicastIPAddressInformation ua in nic.GetIPProperties().UnicastAddresses)
+                {
+                    if (ua.Address != null && ua.Address.AddressFamily == AddressFamily.InterNetwork)
+                    {
+                        string s = ua.Address.ToString();
+                        if (!s.StartsWith("169.254.", StringComparison.Ordinal))
+                        {
+                            ipv4 = s;
+                            break;
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            if (string.IsNullOrEmpty(ipv4))
+            {
+                st.Health = NetHealth.NoLink;
+                return st;
+            }
+
+            st.IpAddress = ipv4;
+            st.Health = NetHealth.Offline;
+            IPAddress localBind = IPAddress.Parse(ipv4);
+            string[] probes = new string[] { "1.1.1.1", "8.8.8.8" };
+
+            foreach (string target in probes)
+            {
+                TcpClient tcp = new TcpClient(AddressFamily.InterNetwork);
+                IAsyncResult iar = null;
+                Stopwatch sw = Stopwatch.StartNew();
+                try
+                {
+                    tcp.Client.Bind(new IPEndPoint(localBind, 0));
+                    iar = tcp.BeginConnect(target, 443, null, null);
+                    if (iar.AsyncWaitHandle.WaitOne(1000))
+                    {
+                        tcp.EndConnect(iar);
+                        sw.Stop();
+                        int ms = (int)sw.ElapsedMilliseconds;
+                        st.LatencyMs = ms;
+                        st.Health = ms < 150 ? NetHealth.Online : NetHealth.Slow;
+                        break;
+                    }
+                }
+                catch { }
+                finally
+                {
+                    try { tcp.Close(); } catch { }
+                    if (iar != null) { try { iar.AsyncWaitHandle.Close(); } catch { } }
+                }
+            }
+            return st;
+        }
+
+        public static uint TryResolveIfIndex(string alias, NetworkInterface[] allNics)
+        {
+            if (string.IsNullOrEmpty(alias) || allNics == null) return 0;
+            foreach (NetworkInterface nic in allNics)
+            {
+                if (!string.Equals(nic.Name, alias, StringComparison.OrdinalIgnoreCase)) continue;
+                try
+                {
+                    IPInterfaceProperties props = nic.GetIPProperties();
+                    if (nic.Supports(NetworkInterfaceComponent.IPv4))
+                        return (uint)props.GetIPv4Properties().Index;
+                    if (nic.Supports(NetworkInterfaceComponent.IPv6))
+                        return (uint)props.GetIPv6Properties().Index;
+                }
+                catch { }
+            }
+            return 0;
+        }
+
+        public static string FormatBytes(long bytes)
+        {
+            CultureInfo inv = CultureInfo.InvariantCulture;
+            if (bytes >= 1099511627776L) return string.Format(inv, "{0:N2} TB", bytes / 1099511627776.0);
+            if (bytes >= 1073741824L)    return string.Format(inv, "{0:N2} GB", bytes / 1073741824.0);
+            if (bytes >= 1048576L)       return string.Format(inv, "{0:N1} MB", bytes / 1048576.0);
+            if (bytes >= 1024L)          return string.Format(inv, "{0:N0} KB", bytes / 1024.0);
+            return bytes + " B";
+        }
+    }
+
+    #endregion
+
+    #region Theme & Settings Dialog
+
+    internal sealed class ThemePalette
+    {
+        public bool IsLight;
+        public Color WindowBg;
+        public Color WindowBorder;
+        public Color CardBg;
+        public Color CardHoverBg;
+        public Color CardActiveBg;
+        public Color CardBorder;
+        public Color CardActiveBorder;
+        public Color BtnBg;
+        public Color BtnHoverBg;
+        public Color BtnActiveBg;
+        public Color Accent;
+        public Color TextPrimary;
+        public Color TextSecondary;
+        public Color TextMuted;
+        public Color GreenDot;
+        public Color AmberDot;
+        public Color RedDot;
+        public Color BlueDot;
+        public Color GreyDot;
+        public Color RxGreen;
+        public Color TxOrange;
+        public Color ExitBtnBg;
+        public Color ExitBtnFg;
+        public Color ExitBtnBorder;
+
+        public static ThemePalette LoadFromWindows()
+        {
+            bool light = false;
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(
+                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize"))
+                {
+                    if (key != null)
+                    {
+                        object v = key.GetValue("AppsUseLightTheme");
+                        if (v != null && Convert.ToInt32(v) == 1) light = true;
+                    }
+                }
+            }
+            catch { }
+
+            if (light)
+            {
+                return new ThemePalette
+                {
+                    IsLight = true,
+                    WindowBg = Color.FromArgb(247, 248, 250),
+                    WindowBorder = Color.FromArgb(205, 210, 218),
+                    CardBg = Color.FromArgb(236, 239, 244),
+                    CardHoverBg = Color.FromArgb(227, 232, 239),
+                    CardActiveBg = Color.FromArgb(221, 236, 249),
+                    CardBorder = Color.FromArgb(210, 215, 223),
+                    CardActiveBorder = Color.FromArgb(12, 116, 192),
+                    BtnBg = Color.FromArgb(232, 235, 240),
+                    BtnHoverBg = Color.FromArgb(218, 223, 232),
+                    BtnActiveBg = Color.FromArgb(211, 230, 246),
+                    Accent = Color.FromArgb(12, 116, 192),
+                    TextPrimary = Color.FromArgb(24, 26, 31),
+                    TextSecondary = Color.FromArgb(88, 94, 106),
+                    TextMuted = Color.FromArgb(132, 138, 150),
+                    GreenDot = Color.FromArgb(39, 155, 76),
+                    AmberDot = Color.FromArgb(204, 146, 24),
+                    RedDot = Color.FromArgb(205, 58, 58),
+                    BlueDot = Color.FromArgb(12, 116, 192),
+                    GreyDot = Color.FromArgb(156, 163, 175),
+                    RxGreen = Color.FromArgb(38, 138, 72),
+                    TxOrange = Color.FromArgb(196, 108, 30),
+                    ExitBtnBg = Color.FromArgb(243, 217, 217),
+                    ExitBtnFg = Color.FromArgb(192, 57, 43),
+                    ExitBtnBorder = Color.FromArgb(216, 168, 168)
+                };
+            }
+
+            return new ThemePalette
+            {
+                IsLight = false,
+                WindowBg = Color.FromArgb(28, 29, 34),
+                WindowBorder = Color.FromArgb(56, 58, 66),
+                CardBg = Color.FromArgb(38, 40, 47),
+                CardHoverBg = Color.FromArgb(46, 48, 56),
+                CardActiveBg = Color.FromArgb(33, 52, 66),
+                CardBorder = Color.FromArgb(58, 60, 70),
+                CardActiveBorder = Color.FromArgb(76, 194, 255),
+                BtnBg = Color.FromArgb(44, 46, 54),
+                BtnHoverBg = Color.FromArgb(56, 59, 69),
+                BtnActiveBg = Color.FromArgb(33, 58, 74),
+                Accent = Color.FromArgb(76, 194, 255),
+                TextPrimary = Color.FromArgb(242, 244, 248),
+                TextSecondary = Color.FromArgb(174, 180, 192),
+                TextMuted = Color.FromArgb(118, 124, 136),
+                GreenDot = Color.FromArgb(52, 199, 89),
+                AmberDot = Color.FromArgb(229, 181, 58),
+                RedDot = Color.FromArgb(229, 78, 78),
+                BlueDot = Color.FromArgb(76, 194, 255),
+                GreyDot = Color.FromArgb(110, 116, 126),
+                RxGreen = Color.FromArgb(79, 180, 119),
+                TxOrange = Color.FromArgb(217, 138, 61),
+                ExitBtnBg = Color.FromArgb(77, 46, 46),
+                ExitBtnFg = Color.FromArgb(255, 158, 158),
+                ExitBtnBorder = Color.FromArgb(120, 64, 64)
+            };
+        }
+    }
+
+    internal sealed class SettingsDialog : Form
+    {
+        private readonly ComboBox _cbLeft;
+        private readonly ComboBox _cbRight;
+        private readonly TextBox _tbHigh;
+        private readonly TextBox _tbLow;
+        private readonly CheckBox _chkAuto;
+        private readonly List<AdapterInfo> _adapters;
+        private readonly float _scale;
+
+        public string SelectedLeft { get; private set; }
+        public string SelectedRight { get; private set; }
+        public int HighMetric { get; private set; }
+        public int LowMetric { get; private set; }
+        public bool Autostart { get; private set; }
+        public bool ExitRequested { get; private set; }
+
+        public SettingsDialog(List<AdapterInfo> adapters, AppConfig cfg, ThemePalette theme)
+        {
+            _adapters = adapters;
+            Text = "Netorious Settings";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterParent;
+            TopMost = true;
+            AutoScaleMode = AutoScaleMode.None;
+            Font = new Font("Segoe UI", 9.2f);
+            BackColor = theme.WindowBg;
+            ForeColor = theme.TextPrimary;
+
+            using (Graphics g = CreateGraphics())
+            {
+                _scale = Math.Max(1f, g.DpiX / 96f);
+            }
+
+            if (!theme.IsLight)
+            {
+                int dark = 1;
+                try { NativeMethods.DwmSetWindowAttribute(Handle, 20, ref dark, sizeof(int)); } catch { }
+            }
+
+            int y = Px(16);
+            Label lblLeft = MakeLabel("Left adapter:", Px(18), y + Px(4), theme.TextSecondary);
+            _cbLeft = MakeCombo(Px(136), y, Px(204), theme);
+            y += Px(34);
+
+            Label lblRight = MakeLabel("Right adapter:", Px(18), y + Px(4), theme.TextSecondary);
+            _cbRight = MakeCombo(Px(136), y, Px(204), theme);
+            y += Px(36);
+
+            foreach (AdapterInfo a in _adapters)
+            {
+                _cbLeft.Items.Add(a);
+                _cbRight.Items.Add(a);
+            }
+            SelectByName(_cbLeft, cfg.LeftAlias);
+            SelectByName(_cbRight, cfg.RightAlias);
+
+            Label lblHi = MakeLabel("Priority metric:", Px(18), y + Px(4), theme.TextSecondary);
+            _tbHigh = MakeTextBox(Px(136), y, Px(66), cfg.HighMetric.ToString(), theme);
+            Label lblHint = MakeLabel("10–30 for VPN safety", Px(210), y + Px(5), theme.TextMuted);
+            lblHint.Font = new Font("Segoe UI", 8f);
+            y += Px(32);
+
+            Label lblLo = MakeLabel("Secondary metric:", Px(18), y + Px(4), theme.TextSecondary);
+            _tbLow = MakeTextBox(Px(136), y, Px(66), cfg.LowMetric.ToString(), theme);
+            y += Px(34);
+
+            _chkAuto = new CheckBox
+            {
+                Text = "Start elevated with Windows (no UAC prompt)",
+                Location = new Point(Px(18), y),
+                Size = new Size(Px(322), Px(24)),
+                Checked = AutostartManager.IsEnabled(false),
+                ForeColor = theme.TextPrimary,
+                BackColor = theme.WindowBg
+            };
+            y += Px(34);
+
+            Button btnExit = new Button
+            {
+                Text = "Exit",
+                Location = new Point(Px(18), y),
+                Size = new Size(Px(76), Px(30)),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = theme.ExitBtnBg,
+                ForeColor = theme.ExitBtnFg,
+                Cursor = Cursors.Hand
+            };
+            btnExit.FlatAppearance.BorderColor = theme.ExitBtnBorder;
+            btnExit.Click += delegate
+            {
+                ExitRequested = true;
+                DialogResult = DialogResult.Abort;
+                Close();
+            };
+
+            Button btnCancel = MakeButton("Cancel", Px(172), y, Px(80), theme, false);
+            btnCancel.DialogResult = DialogResult.Cancel;
+
+            Button btnSave = MakeButton("Save", Px(260), y, Px(80), theme, true);
+            btnSave.Click += OnSaveClick;
+
+            Controls.AddRange(new Control[]
+            {
+                lblLeft, _cbLeft, lblRight, _cbRight,
+                lblHi, _tbHigh, lblHint, lblLo, _tbLow,
+                _chkAuto, btnExit, btnCancel, btnSave
+            });
+            ClientSize = new Size(Px(358), btnSave.Bottom + Px(16));
+            AcceptButton = btnSave;
+            CancelButton = btnCancel;
+        }
+
+        private int Px(float v) { return (int)Math.Round(v * _scale); }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            Rectangle wa = (Owner != null) ? Screen.FromControl(Owner).WorkingArea : Screen.PrimaryScreen.WorkingArea;
+            int x = Math.Max(wa.Left + 8, Math.Min(Left, wa.Right - Width - 8));
+            int y = Math.Max(wa.Top + 8, Math.Min(Top, wa.Bottom - Height - 8));
+            Location = new Point(x, y);
+        }
+
+        private void OnSaveClick(object sender, EventArgs e)
+        {
+            AdapterInfo left = _cbLeft.SelectedItem as AdapterInfo;
+            AdapterInfo right = _cbRight.SelectedItem as AdapterInfo;
+            if (left == null || right == null || string.Equals(left.Name, right.Name, StringComparison.OrdinalIgnoreCase))
+            {
+                MessageBox.Show(this, "Choose two distinct physical network adapters.", "Netorious", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            int hi, lo;
+            if (!int.TryParse(_tbHigh.Text.Trim(), out hi) || !int.TryParse(_tbLow.Text.Trim(), out lo))
+            {
+                MessageBox.Show(this, "Metrics must be whole numbers.", "Netorious", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            if (hi < 1 || lo > 999999 || hi >= lo)
+            {
+                MessageBox.Show(this, "Metrics must be between 1 and 999999, with Priority smaller than Secondary.", "Netorious", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            SelectedLeft = left.Name;
+            SelectedRight = right.Name;
+            HighMetric = hi;
+            LowMetric = lo;
+            Autostart = _chkAuto.Checked;
+            DialogResult = DialogResult.OK;
+            Close();
+        }
+
+        private static void SelectByName(ComboBox cb, string name)
+        {
+            for (int i = 0; i < cb.Items.Count; i++)
+            {
+                AdapterInfo a = cb.Items[i] as AdapterInfo;
+                if (a != null && string.Equals(a.Name, name, StringComparison.OrdinalIgnoreCase))
+                {
+                    cb.SelectedIndex = i;
+                    return;
+                }
+            }
+            if (cb.Items.Count > 0) cb.SelectedIndex = 0;
+        }
+
+        private static Label MakeLabel(string text, int x, int y, Color fg)
+        {
+            return new Label { Text = text, Location = new Point(x, y), AutoSize = true, ForeColor = fg };
+        }
+
+        private static ComboBox MakeCombo(int x, int y, int w, ThemePalette theme)
+        {
+            return new ComboBox
+            {
+                Location = new Point(x, y),
+                Width = w,
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                BackColor = theme.CardBg,
+                ForeColor = theme.TextPrimary,
+                FlatStyle = FlatStyle.Flat
+            };
+        }
+
+        private static TextBox MakeTextBox(int x, int y, int w, string text, ThemePalette theme)
+        {
+            return new TextBox
+            {
+                Location = new Point(x, y),
+                Width = w,
+                Text = text,
+                TextAlign = HorizontalAlignment.Center,
+                BorderStyle = BorderStyle.FixedSingle,
+                BackColor = theme.CardBg,
+                ForeColor = theme.TextPrimary
+            };
+        }
+
+        private Button MakeButton(string text, int x, int y, int w, ThemePalette theme, bool accent)
+        {
+            Button b = new Button
+            {
+                Text = text,
+                Location = new Point(x, y),
+                Size = new Size(w, Px(30)),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = accent ? theme.BtnActiveBg : theme.BtnBg,
+                ForeColor = accent ? theme.Accent : theme.TextPrimary,
+                Cursor = Cursors.Hand
+            };
+            b.FlatAppearance.BorderColor = accent ? theme.CardActiveBorder : theme.CardBorder;
+            return b;
+        }
+    }
+
+    #endregion
+
+    #region Main Card UI
+
+    internal sealed class MainForm : Form
+    {
+        private enum HitTarget
+        {
+            None,
+            LeftCard,
+            RightCard,
+            LeftProps,
+            RightProps,
+            AutoBtn,
+            SwapBtn,
+            DnsBtn,
+            SettingsBtn,
+            MinBtn
+        }
+
+        private readonly AppConfig _cfg;
+        private List<AdapterInfo> _adapters;
+        private AdapterInfo _left;
+        private AdapterInfo _right;
+        private AdapterStatus _leftStatus = new AdapterStatus { Health = NetHealth.Checking };
+        private AdapterStatus _rightStatus = new AdapterStatus { Health = NetHealth.Checking };
+        private SwitchMode _mode = SwitchMode.Left;
+        private SwitchMode _lastSide = SwitchMode.Left;
+        private int _liveLeftMetric;
+        private int _liveRightMetric;
+        private bool _metricsValid = true;
+        private string _transientStatus = string.Empty;
+        private DateTime _transientUntil = DateTime.MinValue;
+        private DateTime _optimisticUntil = DateTime.MinValue;
+
+        private ThemePalette _theme;
+        private float _scale = 1f;
+        private HitTarget _hover = HitTarget.None;
+        private bool _dragging = false;
+        private Point _dragCursorStart;
+        private Point _dragFormStart;
+
+        private RectangleF _rSettings, _rMin;
+        private RectangleF _rLeftCard, _rRightCard, _rLeftProps, _rRightProps;
+        private RectangleF _rAutoBtn, _rSwapBtn, _rDnsBtn;
+
+        private readonly ToolTip _toolTip = new ToolTip { InitialDelay = 350, ReshowDelay = 100 };
+        private HitTarget _lastTipTarget = HitTarget.None;
+
+        private readonly NotifyIcon _tray = new NotifyIcon();
+        private readonly ContextMenu _trayMenu = new ContextMenu();
+        private MenuItem _miLeft, _miRight, _miAuto, _miDns, _miShow, _miExit;
+        private Icon _appIcon;
+        private Icon _trayIcon;
+
+        private readonly object _workLock = new object();
+        private readonly Queue<Action> _workQueue = new Queue<Action>();
+        private readonly AutoResetEvent _workSignal = new AutoResetEvent(false);
+        private readonly ManualResetEvent _stopEvent = new ManualResetEvent(false);
+        private readonly AutoResetEvent _probeWake = new AutoResetEvent(false);
+        private Thread _workerThread;
+        private Thread _probeThread;
+        private System.Windows.Forms.Timer _propsTimer;
+        private string _propsAlias;
+        private bool _propsFound;
+        private int _propsTicks;
+        private EventWaitHandle _wakeEvent;
+        private RegisteredWaitHandle _wakeReg;
+
+        public MainForm(AppConfig cfg, List<AdapterInfo> adapters, AdapterInfo left, AdapterInfo right, EventWaitHandle wakeEvent)
+        {
+            _cfg = cfg;
+            _adapters = adapters;
+            _left = left;
+            _right = right;
+            _wakeEvent = wakeEvent;
+            _theme = ThemePalette.LoadFromWindows();
+
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+
+            Text = "Netorious";
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            TopMost = true;
+            MaximizeBox = false;
+            MinimizeBox = false;
+
+            using (Graphics g = CreateGraphics())
+            {
+                _scale = Math.Max(1f, g.DpiX / 96f);
+            }
+            ClientSize = new Size(Px(440), Px(214));
+            ComputeLayoutRects();
+            AnchorBottomRight();
+            ApplyDwmChrome();
+
+            // Determine initial mode cleanly from config or fast kernel metric read
+            MetricSnapshot lm = NetworkEngine.ReadInterfaceMetric(_left.IfIndex);
+            MetricSnapshot rm = NetworkEngine.ReadInterfaceMetric(_right.IfIndex);
+            _liveLeftMetric = lm.Present ? lm.Metric : _cfg.HighMetric;
+            _liveRightMetric = rm.Present ? rm.Metric : _cfg.LowMetric;
+            _metricsValid = lm.Present && rm.Present;
+
+            if (string.Equals(_cfg.ActiveSide, "Auto", StringComparison.OrdinalIgnoreCase))
+            {
+                _mode = SwitchMode.Auto;
+                _lastSide = SwitchMode.Left;
+            }
+            else if (string.Equals(_cfg.ActiveSide, "Right", StringComparison.OrdinalIgnoreCase))
+            {
+                _mode = SwitchMode.Right;
+                _lastSide = SwitchMode.Right;
+            }
+            else
+            {
+                _mode = SwitchMode.Left;
+                _lastSide = SwitchMode.Left;
+            }
+
+            LoadIconAndTray();
+            SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
+
+            if (_wakeEvent != null)
+            {
+                _wakeReg = ThreadPool.RegisterWaitForSingleObject(_wakeEvent, delegate
+                {
+                    if (!IsDisposed && IsHandleCreated)
+                    {
+                        try { BeginInvoke(new Action(ShowWidget)); } catch { }
+                    }
+                }, null, -1, false);
+            }
+        }
+
+        private int Px(float v) { return (int)Math.Round(v * _scale); }
+        private float S(float v) { return v * _scale; }
+
+        private void ApplyDwmChrome()
+        {
+            if (!IsHandleCreated) return;
+            try
+            {
+                int corner = 2; // DWMWCP_ROUND on Windows 11
+                NativeMethods.DwmSetWindowAttribute(Handle, 33, ref corner, sizeof(int));
+                int borderColor = ColorTranslator.ToWin32(_theme.WindowBorder);
+                NativeMethods.DwmSetWindowAttribute(Handle, 34, ref borderColor, sizeof(int));
+            }
+            catch { }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            ApplyDwmChrome();
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            StartWorkers();
+        }
+
+        private void AnchorBottomRight()
+        {
+            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+            Location = new Point(wa.Right - Width - Px(16), wa.Bottom - Height - Px(16));
+        }
+
+        private void ComputeLayoutRects()
+        {
+            float w = ClientSize.Width;
+            float pad = S(16);
+            float headerH = S(32);
+
+            _rMin      = new RectangleF(w - pad - S(24), S(10), S(24), S(24));
+            _rSettings = new RectangleF(_rMin.Left - S(26), S(10), S(24), S(24));
+
+            float cardTop = headerH + S(10);
+            float cardH = S(96);
+            float gap = S(12);
+            float cardW = (w - pad * 2 - gap) / 2f;
+
+            _rLeftCard  = new RectangleF(pad, cardTop, cardW, cardH);
+            _rRightCard = new RectangleF(pad + cardW + gap, cardTop, cardW, cardH);
+            _rLeftProps  = new RectangleF(_rLeftCard.Right - S(26), _rLeftCard.Top + S(8), S(20), S(20));
+            _rRightProps = new RectangleF(_rRightCard.Right - S(26), _rRightCard.Top + S(8), S(20), S(20));
+
+            float btnTop = cardTop + cardH + S(12);
+            float btnH = S(30);
+            float btnGap = S(8);
+            float autoW = S(84);
+            float swapW = S(88);
+            float dnsW = S(96);
+            float totalBtnW = autoW + swapW + dnsW + btnGap * 2;
+            float startX = (w - totalBtnW) / 2f;
+
+            _rAutoBtn = new RectangleF(startX, btnTop, autoW, btnH);
+            _rSwapBtn = new RectangleF(_rAutoBtn.Right + btnGap, btnTop, swapW, btnH);
+            _rDnsBtn  = new RectangleF(_rSwapBtn.Right + btnGap, btnTop, dnsW, btnH);
+        }
+
+        private void LoadIconAndTray()
+        {
+            string icoPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Netorious Windows Icon.ico");
+            if (File.Exists(icoPath))
+            {
+                try { _appIcon = new Icon(icoPath, SystemInformation.IconSize); } catch { }
+                try { _trayIcon = new Icon(icoPath, SystemInformation.SmallIconSize); } catch { }
+            }
+            if (_appIcon == null || _trayIcon == null)
+            {
+                try
+                {
+                    string exePath = Application.ExecutablePath;
+                    IntPtr hLarge = IntPtr.Zero;
+                    IntPtr hSmall = IntPtr.Zero;
+                    if (NativeMethods.ExtractIconEx(exePath, 0, out hLarge, out hSmall, 1) > 0)
+                    {
+                        if (_appIcon == null && hLarge != IntPtr.Zero)
+                        {
+                            using (Icon tmp = Icon.FromHandle(hLarge)) _appIcon = (Icon)tmp.Clone();
+                        }
+                        if (_trayIcon == null && hSmall != IntPtr.Zero)
+                        {
+                            using (Icon tmp = Icon.FromHandle(hSmall)) _trayIcon = (Icon)tmp.Clone();
+                        }
+                        if (hLarge != IntPtr.Zero) NativeMethods.DestroyIcon(hLarge);
+                        if (hSmall != IntPtr.Zero) NativeMethods.DestroyIcon(hSmall);
+                    }
+                }
+                catch { }
+            }
+            if (_appIcon == null)
+            {
+                try { _appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
+                catch { _appIcon = SystemIcons.Application; }
+            }
+            if (_trayIcon == null) _trayIcon = _appIcon;
+            Icon = _appIcon;
+
+            _miLeft  = new MenuItem("Prioritize " + _left.ShortLabel);
+            _miRight = new MenuItem("Prioritize " + _right.ShortLabel);
+            _miAuto  = new MenuItem("Auto metrics");
+            _miDns   = new MenuItem("Flush DNS");
+            _miShow  = new MenuItem("Show Netorious");
+            _miExit  = new MenuItem("Exit");
+
+            _miLeft.Click  += delegate { SwitchPriority(SwitchMode.Left); };
+            _miRight.Click += delegate { SwitchPriority(SwitchMode.Right); };
+            _miAuto.Click  += delegate { SwitchPriority(SwitchMode.Auto); };
+            _miDns.Click   += delegate { FlushDnsNow(); };
+            _miShow.Click  += delegate { ShowWidget(); };
+            _miExit.Click  += delegate { Close(); };
+
+            _trayMenu.MenuItems.AddRange(new MenuItem[]
+            {
+                _miLeft, _miRight, _miAuto,
+                new MenuItem("-"),
+                _miDns,
+                new MenuItem("-"),
+                _miShow, _miExit
+            });
+
+            _tray.Icon = _trayIcon;
+            _tray.Text = "Netorious";
+            _tray.ContextMenu = _trayMenu;
+            _tray.DoubleClick += delegate { ShowWidget(); };
+            _tray.Visible = true;
+            UpdateTrayChecks();
+        }
+
+        private void UpdateTrayChecks()
+        {
+            if (_miLeft == null) return;
+            _miLeft.Text = "Prioritize " + _left.ShortLabel;
+            _miRight.Text = "Prioritize " + _right.ShortLabel;
+            _miLeft.Checked = (_mode == SwitchMode.Left);
+            _miRight.Checked = (_mode == SwitchMode.Right);
+            _miAuto.Checked = (_mode == SwitchMode.Auto);
+        }
+
+        private void StartWorkers()
+        {
+            _workerThread = new Thread(WorkerLoop) { IsBackground = true, Name = "NetoriousWorker" };
+            _workerThread.Start();
+
+            _probeThread = new Thread(ProbeLoop) { IsBackground = true, Name = "NetoriousProbe" };
+            _probeThread.Start();
+
+            // Sync startup metric state & autostart silently after UI is already visible
+            EnqueueWork(delegate
+            {
+                try
+                {
+                    MetricSnapshot lm = NetworkEngine.ReadInterfaceMetric(_left.IfIndex);
+                    MetricSnapshot rm = NetworkEngine.ReadInterfaceMetric(_right.IfIndex);
+                    bool needSync = false;
+                    if (_mode == SwitchMode.Auto)
+                    {
+                        needSync = !lm.Present || !rm.Present || !lm.Auto || !rm.Auto;
+                    }
+                    else
+                    {
+                        int expL = _mode == SwitchMode.Left ? _cfg.HighMetric : _cfg.LowMetric;
+                        int expR = _mode == SwitchMode.Left ? _cfg.LowMetric : _cfg.HighMetric;
+                        needSync = !lm.Present || !rm.Present || lm.Auto || rm.Auto || lm.Metric != expL || rm.Metric != expR;
+                    }
+                    if (needSync)
+                    {
+                        ApplyModeInternal(_mode, _left, _right, _cfg.HighMetric, _cfg.LowMetric, true);
+                    }
+                    AutostartManager.IsEnabled(true);
+                }
+                catch { }
+            });
+        }
+
+        private void EnqueueWork(Action a)
+        {
+            lock (_workLock) { _workQueue.Enqueue(a); }
+            _workSignal.Set();
+        }
+
+        private void WorkerLoop()
+        {
+            WaitHandle[] handles = new WaitHandle[] { _stopEvent, _workSignal };
+            while (!_stopEvent.WaitOne(0))
+            {
+                if (WaitHandle.WaitAny(handles) == 0) break;
+                List<Action> batch = new List<Action>();
+                lock (_workLock)
+                {
+                    while (_workQueue.Count > 0) batch.Add(_workQueue.Dequeue());
+                }
+                foreach (Action act in batch)
+                {
+                    if (_stopEvent.WaitOne(0)) break;
+                    try { act(); } catch { }
+                }
+            }
+        }
+
+        private void ProbeLoop()
+        {
+            WaitHandle[] handles = new WaitHandle[] { _stopEvent, _probeWake };
+            while (!_stopEvent.WaitOne(0))
+            {
+                AdapterInfo l = _left;
+                AdapterInfo r = _right;
+                NetworkInterface[] allNics = null;
+                try { allNics = NetworkInterface.GetAllNetworkInterfaces(); } catch { }
+
+                if (allNics != null)
+                {
+                    uint resolvedL = NetworkEngine.TryResolveIfIndex(l.Name, allNics);
+                    if (resolvedL != 0) l.IfIndex = resolvedL;
+                    uint resolvedR = NetworkEngine.TryResolveIfIndex(r.Name, allNics);
+                    if (resolvedR != 0) r.IfIndex = resolvedR;
+                }
+
+                AdapterStatus ls = NetworkEngine.ProbeAdapter(l.Name, allNics);
+                AdapterStatus rs = NetworkEngine.ProbeAdapter(r.Name, allNics);
+                MetricSnapshot lm = NetworkEngine.ReadInterfaceMetric(l.IfIndex);
+                MetricSnapshot rm = NetworkEngine.ReadInterfaceMetric(r.IfIndex);
+
+                if (!IsDisposed && IsHandleCreated)
+                {
+                    try
+                    {
+                        BeginInvoke(new Action(delegate
+                        {
+                            if (!ReferenceEquals(l, _left) || !ReferenceEquals(r, _right)) return;
+                            _leftStatus = ls;
+                            _rightStatus = rs;
+                            if (DateTime.UtcNow >= _optimisticUntil)
+                            {
+                                _metricsValid = lm.Present && rm.Present;
+                                if (_metricsValid)
+                                {
+                                    _liveLeftMetric = lm.Metric;
+                                    _liveRightMetric = rm.Metric;
+                                    if (lm.Auto && rm.Auto) _mode = SwitchMode.Auto;
+                                    else _mode = (lm.Metric <= rm.Metric) ? SwitchMode.Left : SwitchMode.Right;
+                                    if (_mode != SwitchMode.Auto) _lastSide = _mode;
+                                    UpdateTrayChecks();
+                                }
+                            }
+                            Invalidate();
+                        }));
+                    }
+                    catch { }
+                }
+
+                if (WaitHandle.WaitAny(handles, 3000) == 0) break;
+            }
+        }
+
+        private void ApplyModeInternal(SwitchMode targetMode, AdapterInfo left, AdapterInfo right, int hi, int lo, bool quietErrors)
+        {
+            try
+            {
+                if (targetMode == SwitchMode.Auto)
+                {
+                    bool anyOk = false;
+                    Exception autoErr = null;
+                    foreach (uint idx in new uint[] { left.IfIndex, right.IfIndex })
+                    {
+                        if (idx == 0) continue;
+                        try { NetworkEngine.RestoreAutoMetric(idx); anyOk = true; }
+                        catch (Exception ex) { autoErr = ex; }
+                    }
+                    if (!anyOk) throw autoErr ?? new InvalidOperationException("No active adapter interface available to restore Auto mode.");
+                }
+                else
+                {
+                    uint primaryIdx = targetMode == SwitchMode.Left ? left.IfIndex : right.IfIndex;
+                    uint secondaryIdx = targetMode == SwitchMode.Left ? right.IfIndex : left.IfIndex;
+                    NetworkEngine.ApplyMetric(primaryIdx, hi);
+                    if (secondaryIdx != 0)
+                    {
+                        try { NetworkEngine.ApplyMetric(secondaryIdx, lo); }
+                        catch { }
+                    }
+                }
+                NetworkEngine.FlushCaches();
+
+                MetricSnapshot lm = NetworkEngine.ReadInterfaceMetric(left.IfIndex);
+                MetricSnapshot rm = NetworkEngine.ReadInterfaceMetric(right.IfIndex);
+                if (!IsDisposed && IsHandleCreated)
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        if (!ReferenceEquals(left, _left) || !ReferenceEquals(right, _right)) return;
+                        _optimisticUntil = DateTime.MinValue;
+                        _metricsValid = lm.Present && rm.Present;
+                        if (_metricsValid)
+                        {
+                            _liveLeftMetric = lm.Metric;
+                            _liveRightMetric = rm.Metric;
+                        }
+                        Invalidate();
+                    }));
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!quietErrors && !IsDisposed && IsHandleCreated)
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        _optimisticUntil = DateTime.MinValue;
+                        MessageBox.Show(this, "Error applying network priority: " + ex.Message,
+                            "Netorious", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        Invalidate();
+                    }));
+                }
+            }
+        }
+
+        private void SwitchPriority(SwitchMode target)
+        {
+            _mode = target;
+            if (target != SwitchMode.Auto) _lastSide = target;
+            _optimisticUntil = DateTime.UtcNow.AddSeconds(4);
+            _transientStatus = string.Empty;
+
+            if (target == SwitchMode.Left)
+            {
+                _liveLeftMetric = _cfg.HighMetric;
+                _liveRightMetric = _cfg.LowMetric;
+                _cfg.ActiveSide = "Left";
+            }
+            else if (target == SwitchMode.Right)
+            {
+                _liveLeftMetric = _cfg.LowMetric;
+                _liveRightMetric = _cfg.HighMetric;
+                _cfg.ActiveSide = "Right";
+            }
+            else
+            {
+                _cfg.ActiveSide = "Auto";
+            }
+
+            UpdateTrayChecks();
+            Invalidate();
+
+            AdapterInfo l = _left, r = _right;
+            int hi = _cfg.HighMetric, lo = _cfg.LowMetric;
+            AppConfig snap = ConfigStore.Snapshot(_cfg);
+            EnqueueWork(delegate
+            {
+                ApplyModeInternal(target, l, r, hi, lo, false);
+                ConfigStore.Save(snap);
+            });
+        }
+
+        private void SwapAdapters()
+        {
+            AdapterInfo tmp = _left;
+            _left = _right;
+            _right = tmp;
+
+            AdapterStatus tmpSt = _leftStatus;
+            _leftStatus = _rightStatus;
+            _rightStatus = tmpSt;
+
+            int tmpMet = _liveLeftMetric;
+            _liveLeftMetric = _liveRightMetric;
+            _liveRightMetric = tmpMet;
+
+            _cfg.LeftAlias = _left.Name;
+            _cfg.RightAlias = _right.Name;
+            if (_mode == SwitchMode.Left) { _mode = SwitchMode.Right; _cfg.ActiveSide = "Right"; }
+            else if (_mode == SwitchMode.Right) { _mode = SwitchMode.Left; _cfg.ActiveSide = "Left"; }
+            _lastSide = (_mode == SwitchMode.Auto) ? (_lastSide == SwitchMode.Left ? SwitchMode.Right : SwitchMode.Left) : _mode;
+
+            UpdateTrayChecks();
+            Invalidate();
+            AppConfig snap = ConfigStore.Snapshot(_cfg);
+            EnqueueWork(delegate { ConfigStore.Save(snap); });
+            _probeWake.Set();
+        }
+
+        private void FlushDnsNow()
+        {
+            _transientStatus = "Flushing DNS...";
+            _transientUntil = DateTime.UtcNow.AddSeconds(2.5);
+            Invalidate();
+            EnqueueWork(delegate
+            {
+                NetworkEngine.FlushCaches();
+                if (!IsDisposed && IsHandleCreated)
+                {
+                    try
+                    {
+                        BeginInvoke(new Action(delegate
+                        {
+                            _transientStatus = "DNS cache cleared";
+                            _transientUntil = DateTime.UtcNow.AddSeconds(2.5);
+                            Invalidate();
+                        }));
+                    }
+                    catch { }
+                }
+            });
+        }
+
+        private void OpenSettings()
+        {
+            List<AdapterInfo> fresh = NetworkEngine.GetPhysicalAdapters();
+            if (fresh.Count >= 2)
+            {
+                _adapters = fresh;
+                DisambiguateLabels(_adapters);
+            }
+            using (SettingsDialog dlg = new SettingsDialog(_adapters, _cfg, _theme))
+            {
+                DialogResult res = dlg.ShowDialog(this);
+                if (dlg.ExitRequested)
+                {
+                    Close();
+                    return;
+                }
+                if (res != DialogResult.OK) return;
+
+                bool adaptersChanged = !string.Equals(_cfg.LeftAlias, dlg.SelectedLeft, StringComparison.OrdinalIgnoreCase) ||
+                                       !string.Equals(_cfg.RightAlias, dlg.SelectedRight, StringComparison.OrdinalIgnoreCase);
+                bool metricsChanged = (_cfg.HighMetric != dlg.HighMetric || _cfg.LowMetric != dlg.LowMetric);
+
+                _cfg.LeftAlias = dlg.SelectedLeft;
+                _cfg.RightAlias = dlg.SelectedRight;
+                _cfg.HighMetric = dlg.HighMetric;
+                _cfg.LowMetric = dlg.LowMetric;
+                _cfg.Autostart = dlg.Autostart;
+
+                _left = FindAdapter(_adapters, _cfg.LeftAlias) ?? _adapters[0];
+                _right = FindAdapter(_adapters, _cfg.RightAlias) ?? _adapters[1];
+
+                bool autoOk = AutostartManager.SetEnabled(dlg.Autostart);
+                if (!autoOk && dlg.Autostart)
+                {
+                    MessageBox.Show(this, "Failed to register autostart task in Task Scheduler.",
+                        "Netorious", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+
+                if (adaptersChanged || metricsChanged)
+                {
+                    if (_mode != SwitchMode.Auto) SwitchPriority(_mode);
+                    else
+                    {
+                        AppConfig snap = ConfigStore.Snapshot(_cfg);
+                        EnqueueWork(delegate { ConfigStore.Save(snap); });
+                    }
+                    _probeWake.Set();
+                }
+                else
+                {
+                    AppConfig snap = ConfigStore.Snapshot(_cfg);
+                    EnqueueWork(delegate { ConfigStore.Save(snap); });
+                }
+                UpdateTrayChecks();
+                Invalidate();
+            }
+        }
+
+        private void OpenAdapterProperties(string alias)
+        {
+            try
+            {
+                Type shellType = Type.GetTypeFromProgID("Shell.Application");
+                dynamic shell = Activator.CreateInstance(shellType);
+                dynamic ncpa = shell.Namespace(0x31);
+                dynamic targetItem = null;
+                foreach (dynamic item in ncpa.Items())
+                {
+                    if (string.Equals(Convert.ToString(item.Name), alias, StringComparison.OrdinalIgnoreCase))
+                    {
+                        targetItem = item;
+                        break;
+                    }
+                }
+                if (targetItem == null)
+                {
+                    Process.Start("control.exe", "ncpa.cpl");
+                    return;
+                }
+
+                TopMost = false;
+                bool invoked = false;
+                try
+                {
+                    targetItem.InvokeVerb("properties");
+                    invoked = true;
+                }
+                catch
+                {
+                    foreach (dynamic v in targetItem.Verbs())
+                    {
+                        string vn = Convert.ToString(v.Name ?? string.Empty).Replace("&", string.Empty);
+                        if (vn.Equals("Properties", StringComparison.OrdinalIgnoreCase))
+                        {
+                            v.DoIt();
+                            invoked = true;
+                            break;
+                        }
+                    }
+                }
+                if (!invoked)
+                {
+                    TopMost = true;
+                    Process.Start("control.exe", "ncpa.cpl");
+                    return;
+                }
+
+                _propsAlias = alias;
+                _propsFound = false;
+                _propsTicks = 0;
+                if (_propsTimer == null)
+                {
+                    _propsTimer = new System.Windows.Forms.Timer { Interval = 250 };
+                    _propsTimer.Tick += OnPropsTimerTick;
+                }
+                _propsTimer.Start();
+            }
+            catch
+            {
+                TopMost = true;
+                try { Process.Start("control.exe", "ncpa.cpl"); } catch { }
+            }
+        }
+
+        private void OnPropsTimerTick(object sender, EventArgs e)
+        {
+            _propsTicks++;
+            IntPtr h = NativeMethods.FindDialogByTitle(_propsAlias, Process.GetCurrentProcess().Id);
+            if (!_propsFound)
+            {
+                if (h != IntPtr.Zero)
+                {
+                    _propsFound = true;
+                    NativeMethods.SetForegroundWindow(h);
+                    _propsTicks = 0;
+                }
+                else if (_propsTicks >= 24)
+                {
+                    _propsTimer.Stop();
+                    TopMost = true;
+                    try { Process.Start("control.exe", "ncpa.cpl"); } catch { }
+                }
+            }
+            else
+            {
+                if (h == IntPtr.Zero || _propsTicks >= 480)
+                {
+                    _propsTimer.Stop();
+                    TopMost = true;
+                }
+            }
+        }
+
+        private void ShowWidget()
+        {
+            Rectangle vs = SystemInformation.VirtualScreen;
+            if (Left < vs.Left || Left > vs.Right - Px(40) || Top < vs.Top || Top > vs.Bottom - Px(40))
+            {
+                AnchorBottomRight();
+            }
+            Visible = true;
+            TopMost = true;
+            Activate();
+        }
+
+        private void HideToTray()
+        {
+            Visible = false;
+            try
+            {
+                _tray.ShowBalloonTip(1500, "Netorious", "Minimized to tray. Double-click the icon to restore.", ToolTipIcon.Info);
+            }
+            catch { }
+        }
+
+        private void OnUserPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
+        {
+            if (e.Category == UserPreferenceCategory.General || e.Category == UserPreferenceCategory.VisualStyle)
+            {
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        _theme = ThemePalette.LoadFromWindows();
+                        ApplyDwmChrome();
+                        Invalidate();
+                    }));
+                }
+                catch { }
+            }
+        }
+
+        #region Hit-Testing, Mouse & Painting
+
+        private HitTarget HitTest(Point pt)
+        {
+            if (_rMin.Contains(pt)) return HitTarget.MinBtn;
+            if (_rSettings.Contains(pt)) return HitTarget.SettingsBtn;
+            if (_rLeftProps.Contains(pt)) return HitTarget.LeftProps;
+            if (_rRightProps.Contains(pt)) return HitTarget.RightProps;
+            if (_rLeftCard.Contains(pt)) return HitTarget.LeftCard;
+            if (_rRightCard.Contains(pt)) return HitTarget.RightCard;
+            if (_rAutoBtn.Contains(pt)) return HitTarget.AutoBtn;
+            if (_rSwapBtn.Contains(pt)) return HitTarget.SwapBtn;
+            if (_rDnsBtn.Contains(pt)) return HitTarget.DnsBtn;
+            return HitTarget.None;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (_dragging)
+            {
+                Point cur = Cursor.Position;
+                Location = new Point(_dragFormStart.X + (cur.X - _dragCursorStart.X),
+                                     _dragFormStart.Y + (cur.Y - _dragCursorStart.Y));
+                return;
+            }
+            HitTarget h = HitTest(e.Location);
+            if (h != _hover)
+            {
+                _hover = h;
+                Cursor = (h == HitTarget.None) ? Cursors.Default : Cursors.Hand;
+                Invalidate();
+            }
+            if (h != _lastTipTarget)
+            {
+                _lastTipTarget = h;
+                string tip = null;
+                switch (h)
+                {
+                    case HitTarget.LeftCard:    tip = _left.Name + " — " + _left.Description + "\nClick to prioritize"; break;
+                    case HitTarget.RightCard:   tip = _right.Name + " — " + _right.Description + "\nClick to prioritize"; break;
+                    case HitTarget.LeftProps:   tip = "Open " + _left.Name + " properties"; break;
+                    case HitTarget.RightProps:  tip = "Open " + _right.Name + " properties"; break;
+                    case HitTarget.AutoBtn:     tip = "Restore automatic Windows metrics"; break;
+                    case HitTarget.SwapBtn:     tip = "Swap Left and Right adapters"; break;
+                    case HitTarget.DnsBtn:      tip = "Flush Windows DNS resolver cache"; break;
+                    case HitTarget.SettingsBtn: tip = "Settings"; break;
+                    case HitTarget.MinBtn:      tip = "Minimize to tray"; break;
+                }
+                _toolTip.SetToolTip(this, tip);
+            }
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (_hover != HitTarget.None)
+            {
+                _hover = HitTarget.None;
+                Cursor = Cursors.Default;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left) return;
+            HitTarget h = HitTest(e.Location);
+            if (h == HitTarget.None)
+            {
+                _dragging = true;
+                _dragCursorStart = Cursor.Position;
+                _dragFormStart = Location;
+                Capture = true;
+            }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (_dragging)
+            {
+                _dragging = false;
+                Capture = false;
+                Rectangle vs = SystemInformation.VirtualScreen;
+                int minVis = Px(60);
+                int clampedX = Math.Max(vs.Left - Width + minVis, Math.Min(Left, vs.Right - minVis));
+                int clampedY = Math.Max(vs.Top, Math.Min(Top, vs.Bottom - minVis));
+                Location = new Point(clampedX, clampedY);
+                return;
+            }
+            if (e.Button != MouseButtons.Left) return;
+
+            switch (HitTest(e.Location))
+            {
+                case HitTarget.LeftCard:    SwitchPriority(SwitchMode.Left); break;
+                case HitTarget.RightCard:   SwitchPriority(SwitchMode.Right); break;
+                case HitTarget.LeftProps:   OpenAdapterProperties(_left.Name); break;
+                case HitTarget.RightProps:  OpenAdapterProperties(_right.Name); break;
+                case HitTarget.AutoBtn:     SwitchPriority(SwitchMode.Auto); break;
+                case HitTarget.SwapBtn:     SwapAdapters(); break;
+                case HitTarget.DnsBtn:      FlushDnsNow(); break;
+                case HitTarget.SettingsBtn: OpenSettings(); break;
+                case HitTarget.MinBtn:      HideToTray(); break;
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            g.Clear(_theme.WindowBg);
+
+            // Subtle 1px outer frame (visible on Win10 or crisp highlight on Win11)
+            using (Pen outerPen = new Pen(_theme.WindowBorder, 1f))
+            {
+                g.DrawRectangle(outerPen, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
+            }
+
+            // Header title & top-right buttons
+            using (Font brandFont = new Font("Segoe UI", 8.5f, FontStyle.Bold))
+            {
+                TextRenderer.DrawText(g, "NETORIOUS", brandFont,
+                    new Rectangle(Px(16), Px(12), Px(140), Px(20)), _theme.TextMuted,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
+            }
+            DrawHeaderButton(g, _rSettings, "\u2699", _hover == HitTarget.SettingsBtn, 10.5f);
+            DrawHeaderButton(g, _rMin, "\u2014", _hover == HitTarget.MinBtn, 9.5f);
+
+            // Adapter cards
+            DrawAdapterCard(g, _rLeftCard, _rLeftProps, _left, _leftStatus,
+                _mode == SwitchMode.Left, _hover == HitTarget.LeftCard, _hover == HitTarget.LeftProps,
+                _metricsValid ? _liveLeftMetric : (int?)null);
+            DrawAdapterCard(g, _rRightCard, _rRightProps, _right, _rightStatus,
+                _mode == SwitchMode.Right, _hover == HitTarget.RightCard, _hover == HitTarget.RightProps,
+                _metricsValid ? _liveRightMetric : (int?)null);
+
+            // Action buttons
+            DrawPillButton(g, _rAutoBtn, "Auto", _mode == SwitchMode.Auto, _hover == HitTarget.AutoBtn);
+            DrawPillButton(g, _rSwapBtn, "\u21C4  Swap", false, _hover == HitTarget.SwapBtn);
+            DrawPillButton(g, _rDnsBtn, "Flush DNS", false, _hover == HitTarget.DnsBtn);
+
+            // Bottom status line
+            string statusText;
+            Color statusColor = _theme.TextMuted;
+            if (!string.IsNullOrEmpty(_transientStatus) && DateTime.UtcNow < _transientUntil)
+            {
+                statusText = _transientStatus;
+                statusColor = _theme.Accent;
+            }
+            else if (!_metricsValid)
+            {
+                statusText = "An adapter is disabled or unavailable";
+            }
+            else if (_mode == SwitchMode.Auto)
+            {
+                statusText = string.Format("Auto mode (metrics {0} / {1})", _liveLeftMetric, _liveRightMetric);
+            }
+            else
+            {
+                string activeLabel = _mode == SwitchMode.Left ? _left.ShortLabel : _right.ShortLabel;
+                statusText = string.Format("Priority: {0}  ({1} / {2})", activeLabel, _liveLeftMetric, _liveRightMetric);
+            }
+
+            using (Font stFont = new Font("Segoe UI", 8.5f))
+            {
+                TextRenderer.DrawText(g, statusText, stFont,
+                    new Rectangle(Px(16), (int)_rAutoBtn.Bottom + Px(6), ClientSize.Width - Px(32), Px(22)),
+                    statusColor, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            }
+        }
+
+        private void DrawHeaderButton(Graphics g, RectangleF r, string glyph, bool hovered, float fontPt)
+        {
+            if (hovered)
+            {
+                using (GraphicsPath gp = RoundedRect(r, S(6)))
+                using (SolidBrush br = new SolidBrush(_theme.BtnHoverBg))
+                {
+                    g.FillPath(br, gp);
+                }
+            }
+            using (Font f = new Font("Segoe UI Symbol", fontPt))
+            {
+                Color fg = hovered ? _theme.TextPrimary : _theme.TextMuted;
+                TextRenderer.DrawText(g, glyph, f, Rectangle.Round(r), fg,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            }
+        }
+
+        private void DrawPillButton(Graphics g, RectangleF r, string text, bool active, bool hovered)
+        {
+            Color bg = active ? _theme.BtnActiveBg : (hovered ? _theme.BtnHoverBg : _theme.BtnBg);
+            Color border = active ? _theme.CardActiveBorder : _theme.CardBorder;
+            Color fg = active ? _theme.Accent : _theme.TextPrimary;
+
+            using (GraphicsPath gp = RoundedRect(r, S(8)))
+            using (SolidBrush br = new SolidBrush(bg))
+            using (Pen pen = new Pen(border, 1f))
+            {
+                g.FillPath(br, gp);
+                g.DrawPath(pen, gp);
+            }
+            using (Font f = new Font("Segoe UI", 8.8f, active ? FontStyle.Bold : FontStyle.Regular))
+            {
+                TextRenderer.DrawText(g, text, f, Rectangle.Round(r), fg,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            }
+        }
+
+        private void DrawAdapterCard(Graphics g, RectangleF r, RectangleF rProps, AdapterInfo ad,
+            AdapterStatus st, bool active, bool cardHovered, bool propsHovered, int? metric)
+        {
+            Color bg = active ? _theme.CardActiveBg : (cardHovered ? _theme.CardHoverBg : _theme.CardBg);
+            Color border = active ? _theme.CardActiveBorder : _theme.CardBorder;
+
+            using (GraphicsPath gp = RoundedRect(r, S(10)))
+            using (SolidBrush br = new SolidBrush(bg))
+            using (Pen pen = new Pen(border, active ? 1.6f : 1f))
+            {
+                g.FillPath(br, gp);
+                g.DrawPath(pen, gp);
+            }
+
+            // Title row
+            Rectangle titleRect = new Rectangle((int)r.Left + Px(12), (int)r.Top + Px(8),
+                                                (int)r.Width - Px(42), Px(24));
+            using (Font titleFont = new Font("Segoe UI", 11f, FontStyle.Bold))
+            {
+                TextRenderer.DrawText(g, ad.ShortLabel, titleFont, titleRect,
+                    active ? _theme.Accent : _theme.TextPrimary,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            }
+
+            // Properties gear inside card
+            if (propsHovered)
+            {
+                using (GraphicsPath gp = RoundedRect(rProps, S(4)))
+                using (SolidBrush br = new SolidBrush(_theme.BtnHoverBg))
+                {
+                    g.FillPath(br, gp);
+                }
+            }
+            using (Font gf = new Font("Segoe UI Symbol", 9f))
+            {
+                TextRenderer.DrawText(g, "\u2699", gf, Rectangle.Round(rProps),
+                    propsHovered ? _theme.TextPrimary : _theme.TextMuted,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            }
+
+            // Status dot + IP + Latency row
+            float dotSize = S(11);
+            float dotX = r.Left + S(12);
+            float dotY = r.Top + S(42);
+            Color dotColor;
+            switch (st.Health)
+            {
+                case NetHealth.Online:   dotColor = _theme.GreenDot; break;
+                case NetHealth.Slow:     dotColor = _theme.AmberDot; break;
+                case NetHealth.Offline:  dotColor = _theme.RedDot; break;
+                case NetHealth.Checking: dotColor = _theme.BlueDot; break;
+                default:                 dotColor = _theme.GreyDot; break;
+            }
+            using (SolidBrush dbr = new SolidBrush(dotColor))
+            {
+                g.FillEllipse(dbr, dotX, dotY, dotSize, dotSize);
+            }
+
+            string ipText = string.IsNullOrEmpty(st.IpAddress) ? "No link" : st.IpAddress;
+            string latText = st.LatencyMs.HasValue ? (st.LatencyMs.Value + " ms") : string.Empty;
+            Rectangle ipRect = new Rectangle((int)(dotX + dotSize + S(6)), (int)r.Top + Px(36),
+                                             (int)r.Width - Px(92), Px(22));
+            using (Font ipFont = new Font("Segoe UI", 9f))
+            {
+                TextRenderer.DrawText(g, ipText, ipFont, ipRect, _theme.TextSecondary,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            }
+            if (!string.IsNullOrEmpty(latText))
+            {
+                Rectangle latRect = new Rectangle((int)r.Right - Px(58), (int)r.Top + Px(36), Px(48), Px(22));
+                using (Font latFont = new Font("Segoe UI", 8.2f))
+                {
+                    TextRenderer.DrawText(g, latText, latFont, latRect, _theme.TextMuted,
+                        TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+                }
+            }
+
+            // Bottom row: traffic & metric tag
+            string dn = st.RxBytes.HasValue && !string.IsNullOrEmpty(st.IpAddress)
+                ? "\u2193" + NetworkEngine.FormatBytes(st.RxBytes.Value) : string.Empty;
+            string up = st.TxBytes.HasValue && !string.IsNullOrEmpty(st.IpAddress)
+                ? "\u2191" + NetworkEngine.FormatBytes(st.TxBytes.Value) : string.Empty;
+            int rowY = (int)r.Top + Px(64);
+            using (Font tf = new Font("Segoe UI", 7.8f))
+            {
+                if (!string.IsNullOrEmpty(dn))
+                {
+                    TextRenderer.DrawText(g, dn, tf, new Rectangle((int)r.Left + Px(11), rowY, Px(66), Px(18)),
+                        _theme.RxGreen, TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
+                    TextRenderer.DrawText(g, up, tf, new Rectangle((int)r.Left + Px(78), rowY, Px(66), Px(18)),
+                        _theme.TxOrange, TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
+                }
+                if (metric.HasValue)
+                {
+                    string mBadge = active ? "Primary" : ("M:" + metric.Value);
+                    TextRenderer.DrawText(g, mBadge, tf,
+                        new Rectangle((int)r.Right - Px(54), rowY, Px(44), Px(18)),
+                        active ? _theme.Accent : _theme.TextMuted,
+                        TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+                }
+            }
+        }
+
+        private static GraphicsPath RoundedRect(RectangleF bounds, float radius)
+        {
+            float d = radius * 2f;
+            GraphicsPath path = new GraphicsPath();
+            path.AddArc(bounds.X, bounds.Y, d, d, 180, 90);
+            path.AddArc(bounds.Right - d, bounds.Y, d, d, 270, 90);
+            path.AddArc(bounds.Right - d, bounds.Bottom - d, d, d, 0, 90);
+            path.AddArc(bounds.X, bounds.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+
+        #endregion
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                try { SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged; } catch { }
+                try { if (_propsTimer != null) _propsTimer.Dispose(); } catch { }
+                try { _stopEvent.Set(); } catch { }
+                try { _workSignal.Set(); } catch { }
+                try { _probeWake.Set(); } catch { }
+                try { if (_wakeReg != null) _wakeReg.Unregister(null); } catch { }
+                try { _tray.Visible = false; _tray.Dispose(); } catch { }
+                try { if (_trayIcon != null && !ReferenceEquals(_trayIcon, _appIcon)) _trayIcon.Dispose(); } catch { }
+                try { if (_appIcon != null) _appIcon.Dispose(); } catch { }
+                try { _trayMenu.Dispose(); } catch { }
+                try { _toolTip.Dispose(); } catch { }
+                try { _stopEvent.Dispose(); _workSignal.Dispose(); _probeWake.Dispose(); } catch { }
+            }
+            base.Dispose(disposing);
+        }
+
+        internal static void DisambiguateLabels(List<AdapterInfo> list)
+        {
+            Dictionary<string, int> counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (AdapterInfo a in list)
+            {
+                int c;
+                counts.TryGetValue(a.ShortLabel, out c);
+                counts[a.ShortLabel] = c + 1;
+            }
+            foreach (AdapterInfo a in list)
+            {
+                if (counts[a.ShortLabel] > 1)
+                {
+                    a.ShortLabel = a.ShortLabel + " (" + a.Name + ")";
+                }
+            }
+        }
+
+        internal static AdapterInfo FindAdapter(List<AdapterInfo> list, string name)
+        {
+            if (string.IsNullOrEmpty(name)) return null;
+            foreach (AdapterInfo a in list)
+            {
+                if (string.Equals(a.Name, name, StringComparison.OrdinalIgnoreCase)) return a;
+            }
+            return null;
+        }
+    }
+
+    #endregion
+
+    internal static class Program
+    {
+        [STAThread]
+        private static void Main()
+        {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+
+            // Ensure elevated privileges if launched without manifest (safety check)
+            WindowsPrincipal wp = new WindowsPrincipal(WindowsIdentity.GetCurrent());
+            if (!wp.IsInRole(WindowsBuiltInRole.Administrator))
+            {
+                try
+                {
+                    Process.Start(new ProcessStartInfo
+                    {
+                        FileName = Application.ExecutablePath,
+                        UseShellExecute = true,
+                        Verb = "runas"
+                    });
+                }
+                catch { }
+                return;
+            }
+
+            bool createdNew = false;
+            Mutex mutex = null;
+            EventWaitHandle wakeEvent = null;
+            try
+            {
+                mutex = new Mutex(true, @"Local\Netorious_SingleInstance_Mutex", out createdNew);
+                wakeEvent = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\Netorious_Wakeup_Event");
+            }
+            catch
+            {
+                createdNew = true;
+            }
+
+            if (!createdNew)
+            {
+                try { if (wakeEvent != null) wakeEvent.Set(); } catch { }
+                try { if (wakeEvent != null) wakeEvent.Dispose(); } catch { }
+                try { if (mutex != null) mutex.Dispose(); } catch { }
+                return;
+            }
+
+            try
+            {
+                AppConfig cfg = ConfigStore.Load();
+                List<AdapterInfo> adapters = NetworkEngine.GetPhysicalAdapters();
+                if (adapters.Count < 2)
+                {
+                    StringBuilder sb = new StringBuilder();
+                    foreach (AdapterInfo a in adapters) sb.AppendLine(a.Name + " - " + a.Description);
+                    if (sb.Length == 0) sb.AppendLine("(none detected)");
+                    MessageBox.Show(
+                        "Netorious requires at least two physical network adapters (found: " + adapters.Count + ").\n\nAdapters on this PC:\n" + sb.ToString(),
+                        "Netorious", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+
+                MainForm.DisambiguateLabels(adapters);
+                AdapterInfo left = MainForm.FindAdapter(adapters, cfg.LeftAlias);
+                AdapterInfo right = MainForm.FindAdapter(adapters, cfg.RightAlias);
+
+                if (left == null || right == null || string.Equals(left.Name, right.Name, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (left != null)
+                    {
+                        foreach (AdapterInfo a in adapters)
+                        {
+                            if (!string.Equals(a.Name, left.Name, StringComparison.OrdinalIgnoreCase)) { right = a; break; }
+                        }
+                    }
+                    else if (right != null)
+                    {
+                        foreach (AdapterInfo a in adapters)
+                        {
+                            if (!string.Equals(a.Name, right.Name, StringComparison.OrdinalIgnoreCase)) { left = a; break; }
+                        }
+                    }
+                    else
+                    {
+                        left = adapters[0];
+                        right = adapters[1];
+                    }
+                }
+
+                cfg.LeftAlias = left.Name;
+                cfg.RightAlias = right.Name;
+
+                using (MainForm form = new MainForm(cfg, adapters, left, right, wakeEvent))
+                {
+                    Application.Run(form);
+                }
+            }
+            finally
+            {
+                try { if (wakeEvent != null) wakeEvent.Dispose(); } catch { }
+                try { if (mutex != null) { mutex.ReleaseMutex(); mutex.Dispose(); } } catch { }
+            }
+        }
+    }
+}

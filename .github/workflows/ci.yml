@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+
+jobs:
+  build-and-verify:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify PowerShell script syntax and encoding
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($script in @('Build.ps1', 'Diag-Net.ps1')) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path $script).Path, [ref]$tokens, [ref]$errors
+            )
+            if ($errors -and $errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error "$script`: $($_.Message)" }
+              exit 1
+            }
+          }
+
+          $textFiles = Get-ChildItem -Recurse -File | Where-Object {
+            $_.Extension -in '.cs', '.iss', '.ps1', '.bat', '.md', '.svg', '.yml', '.yaml', '.manifest'
+          }
+          foreach ($f in $textFiles) {
+            $raw = Get-Content -LiteralPath $f.FullName -Raw -Encoding UTF8
+            if ($raw -match '[\u0400-\u04FF]') {
+              throw "Unexpected Cyrillic character found in $($f.FullName)"
+            }
+          }
+
+      - name: Build standalone Netorious.exe
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\Build.ps1
+
+      - name: Verify compiled assembly and UI contracts
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type -AssemblyName System.Drawing
+
+          $exePath = (Resolve-Path '.\Netorious.exe').Path
+          $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exePath)
+          Write-Host "FileVersion: $($info.FileVersion), ProductVersion: $($info.ProductVersion), ProductName: $($info.ProductName), CompanyName: $($info.CompanyName)"
+          if ($info.ProductName -ne 'Netorious') { throw "Unexpected ProductName: $($info.ProductName)" }
+          if ($info.CompanyName -ne 'DoctorLestrange') { throw "Unexpected CompanyName: $($info.CompanyName)" }
+          if (-not $info.FileVersion.StartsWith('0.1.0')) { throw "Unexpected FileVersion: $($info.FileVersion)" }
+
+          $flags = [System.Reflection.BindingFlags]'NonPublic, Public, Static, Instance'
+          $asm = [System.Reflection.Assembly]::LoadFrom($exePath)
+          $hitTarget = $asm.GetType('Netorious.MainForm+HitTarget', $true)
+          if ([Enum]::GetNames($hitTarget) -contains 'CloseBtn') {
+            throw 'MainForm+HitTarget must not contain CloseBtn.'
+          }
+
+          $paletteType = $asm.GetType('Netorious.ThemePalette', $true)
+          $palette = $paletteType.GetMethod('LoadFromWindows', $flags).Invoke($null, @())
+
+          $cfgType = $asm.GetType('Netorious.AppConfig', $true)
+          $cfg = [Activator]::CreateInstance($cfgType)
+          $adInfoType = $asm.GetType('Netorious.AdapterInfo', $true)
+          $listType = [System.Collections.Generic.List``1].MakeGenericType($adInfoType)
+          $adapters = [Activator]::CreateInstance($listType)
+
+          $dlgType = $asm.GetType('Netorious.SettingsDialog', $true)
+          $dlg = [Activator]::CreateInstance($dlgType, $flags, $null, @($adapters, $cfg, $palette), $null)
+          try {
+            $exitBtn = $dlg.Controls | Where-Object { $_ -is [System.Windows.Forms.Button] -and $_.Text -eq 'Exit' } | Select-Object -First 1
+            if (-not $exitBtn) { throw 'SettingsDialog is missing the Exit button.' }
+            $onClick = [System.Windows.Forms.Button].GetMethod('OnClick', $flags)
+            $onClick.Invoke($exitBtn, @([EventArgs]::Empty))
+            if (-not $dlg.ExitRequested) {
+              throw 'Clicking Exit in SettingsDialog did not set ExitRequested = true.'
+            }
+          } finally {
+            $dlg.Dispose()
+          }
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Netorious-win
+          path: |
+            Netorious.exe
+            Netorious Windows Icon.ico
+          if-no-files-found: error

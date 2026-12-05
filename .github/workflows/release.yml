@@ -1,0 +1,204 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+        type: string
+      prerelease:
+        description: 'Mark release as a pre-release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
+            '${{ github.event.inputs.tag }}'
+          } else {
+            '${{ github.ref_name }}'
+          }
+          if ($tag -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid release tag '$tag'. Expected semantic version tag such as v0.1.0."
+          }
+          $version = $tag.TrimStart('v')
+          $coreVersion = ($version -split '-')[0]
+          $isPrerelease = if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
+            '${{ github.event.inputs.prerelease }}' -eq 'true'
+          } else {
+            $tag -match '-'
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "core_version=$coreVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Verify assembly version matches tag
+        shell: pwsh
+        run: |
+          $core = '${{ steps.meta.outputs.core_version }}'
+          $cs = Get-Content -LiteralPath '.\Netorious.cs' -Raw -Encoding UTF8
+          if ($cs -notmatch [regex]::Escape("AssemblyFileVersion(`"$core.0`")")) {
+            throw "Netorious.cs AssemblyFileVersion does not match release version $core.0"
+          }
+
+      - name: Build standalone Netorious.exe
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\Build.ps1
+
+      - name: Verify release binary
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exePath = (Resolve-Path '.\Netorious.exe').Path
+          $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exePath)
+          if ($info.ProductName -ne 'Netorious') { throw "Unexpected ProductName: $($info.ProductName)" }
+          if ($info.CompanyName -ne 'DoctorLestrange') { throw "Unexpected CompanyName: $($info.CompanyName)" }
+          if (-not $info.FileVersion.StartsWith('${{ steps.meta.outputs.core_version }}')) {
+            throw "Compiled FileVersion '$($info.FileVersion)' does not match '${{ steps.meta.outputs.core_version }}'"
+          }
+
+          Add-Type -AssemblyName System.Windows.Forms
+          $asm = [System.Reflection.Assembly]::LoadFrom($exePath)
+          $hitTarget = $asm.GetType('Netorious.MainForm+HitTarget', $true)
+          if ([Enum]::GetNames($hitTarget) -contains 'CloseBtn') {
+            throw 'MainForm+HitTarget must not contain CloseBtn.'
+          }
+
+      - name: Build Windows installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $defaultPath = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            if (Test-Path -LiteralPath $defaultPath) { $iscc = $defaultPath }
+          }
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y
+            $defaultPath = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            $iscc = if (Test-Path -LiteralPath $defaultPath) { $defaultPath } else { 'iscc' }
+          }
+          New-Item -ItemType Directory -Path 'dist' -Force | Out-Null
+          $tag = '${{ steps.meta.outputs.tag }}'
+          $core = '${{ steps.meta.outputs.core_version }}'
+          & $iscc "/DAppVersion=$core" "/DOutputName=Netorious-$tag-win-setup" '.\Netorious.iss'
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed with exit code $LASTEXITCODE" }
+
+      - name: Package release assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = '${{ steps.meta.outputs.tag }}'
+          $setupName = "Netorious-$tag-win-setup.exe"
+          New-Item -ItemType Directory -Path 'dist' -Force | Out-Null
+
+          Copy-Item -LiteralPath '.\Netorious.exe' -Destination 'dist\Netorious.exe' -Force
+
+          $stage = Join-Path $env:TEMP "netorious-stage-$tag"
+          if (Test-Path $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item -LiteralPath '.\Netorious.exe' -Destination (Join-Path $stage 'Netorious.exe')
+          Copy-Item -LiteralPath '.\Netorious Windows Icon.ico' -Destination (Join-Path $stage 'Netorious Windows Icon.ico')
+          Copy-Item -LiteralPath '.\README.md' -Destination (Join-Path $stage 'README.md')
+          Copy-Item -LiteralPath '.\LICENSE' -Destination (Join-Path $stage 'LICENSE')
+
+          $zipName = "Netorious-$tag-win.zip"
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath (Join-Path 'dist' $zipName) -Force
+          Remove-Item -LiteralPath $stage -Recurse -Force
+
+          Push-Location 'dist'
+          try {
+            $hashes = foreach ($file in @($setupName, 'Netorious.exe', $zipName)) {
+              $h = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$h  $file"
+            }
+            $hashes | Set-Content -LiteralPath 'SHA256SUMS.txt' -Encoding ASCII
+          } finally {
+            Pop-Location
+          }
+
+      - name: Generate release notes
+        shell: pwsh
+        run: |
+          $tag = '${{ steps.meta.outputs.tag }}'
+          $setupName = "Netorious-$tag-win-setup.exe"
+          $setupHash = (Get-FileHash -LiteralPath "dist\$setupName" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $exeHash = (Get-FileHash -LiteralPath 'dist\Netorious.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash -LiteralPath "dist\Netorious-$tag-win.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+
+          $notes = @"
+## Netorious $tag
+
+Lightweight native Windows utility for instant network interface priority switching, live traffic monitoring, and connection health diagnostics.
+
+### Downloads
+- **`$setupName`** — Windows installer (Start Menu / optional Desktop shortcut, Add/Remove Programs uninstaller)
+- **`Netorious.exe`** — Standalone portable executable (`.NET Framework 4.x`, zero extra runtime install required on Windows 10/11)
+- **`Netorious-$tag-win.zip`** — Portable archive containing `Netorious.exe`, `Netorious Windows Icon.ico`, `README.md`, and `LICENSE`
+- **`SHA256SUMS.txt`** — SHA-256 checksums for verification
+
+### SHA-256 Checksums
+```text
+$setupHash  $setupName
+$exeHash  Netorious.exe
+$zipHash  Netorious-$tag-win.zip
+```
+"@
+          $notes | Set-Content -LiteralPath 'dist\RELEASE_NOTES.md' -Encoding UTF8
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = '${{ steps.meta.outputs.tag }}'
+          $setupPath = "dist\Netorious-$tag-win-setup.exe"
+          $zipPath = "dist\Netorious-$tag-win.zip"
+          $prereleaseFlag = @()
+          if ('${{ steps.meta.outputs.prerelease }}' -eq 'true') {
+            $prereleaseFlag = @('--prerelease')
+          }
+
+          $releaseExists = $false
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            $releaseExists = $true
+          }
+
+          if ($releaseExists) {
+            gh release upload $tag $setupPath 'dist\Netorious.exe' $zipPath 'dist\SHA256SUMS.txt' --clobber
+            gh release edit $tag --notes-file 'dist\RELEASE_NOTES.md'
+          } else {
+            gh release create $tag `
+              $setupPath `
+              'dist\Netorious.exe' `
+              $zipPath `
+              'dist\SHA256SUMS.txt' `
+              --target '${{ github.sha }}' `
+              --title "Netorious $tag" `
+              --notes-file 'dist\RELEASE_NOTES.md' `
+              @prereleaseFlag
+          }
