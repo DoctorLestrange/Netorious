@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="Netorious%20Logo%20Icon%20with%20Background.svg" alt="Netorious Logo" width="96" />
+  <img src="Netorious%20Logo%20Icon.svg" alt="Netorious Logo" width="96" />
 </p>
 
 # Netorious
