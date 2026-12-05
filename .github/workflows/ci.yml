@@ -54,12 +54,18 @@ jobs:
           Add-Type -AssemblyName System.Windows.Forms
           Add-Type -AssemblyName System.Drawing
 
+          $cs = Get-Content -LiteralPath '.\Netorious.cs' -Raw -Encoding UTF8
+          if ($cs -notmatch 'AssemblyFileVersion\("([^"]+)"\)') {
+            throw 'Could not read AssemblyFileVersion from Netorious.cs.'
+          }
+          $expectedVersion = $Matches[1]
+
           $exePath = (Resolve-Path '.\Netorious.exe').Path
           $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exePath)
           Write-Host "FileVersion: $($info.FileVersion), ProductVersion: $($info.ProductVersion), ProductName: $($info.ProductName), CompanyName: $($info.CompanyName)"
           if ($info.ProductName -ne 'Netorious') { throw "Unexpected ProductName: $($info.ProductName)" }
           if ($info.CompanyName -ne 'DoctorLestrange') { throw "Unexpected CompanyName: $($info.CompanyName)" }
-          if (-not $info.FileVersion.StartsWith('0.1.0')) { throw "Unexpected FileVersion: $($info.FileVersion)" }
+          if ($info.FileVersion -ne $expectedVersion) { throw "Unexpected FileVersion: $($info.FileVersion) (expected $expectedVersion)" }
 
           $flags = [System.Reflection.BindingFlags]'NonPublic, Public, Static, Instance'
           $asm = [System.Reflection.Assembly]::LoadFrom($exePath)
@@ -77,6 +83,16 @@ jobs:
           $listType = [System.Collections.Generic.List``1].MakeGenericType($adInfoType)
           $adapters = [Activator]::CreateInstance($listType)
 
+          $iss = Get-Content -LiteralPath '.\Netorious.iss' -Raw -Encoding UTF8
+          if ($iss -notmatch 'runascurrentuser') {
+            throw 'Netorious.iss postinstall [Run] must include runascurrentuser.'
+          }
+
+          $progType = $asm.GetType('Netorious.Program', $true)
+          $mTrayFlag = $progType.GetMethod('HasTrayFlag', $flags)
+          if (-not [bool]$mTrayFlag.Invoke($null, @(,[string[]]@('--tray')))) {
+            throw 'Program.HasTrayFlag failed for --tray.'
+          }
           $dlgType = $asm.GetType('Netorious.SettingsDialog', $true)
           $dlg = [Activator]::CreateInstance($dlgType, $flags, $null, @($adapters, $cfg, $palette), $null)
           try {

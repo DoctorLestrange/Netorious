@@ -25,9 +25,9 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("Netorious")]
 [assembly: AssemblyCompany("DoctorLestrange")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 DoctorLestrange")]
-[assembly: AssemblyVersion("0.1.0.0")]
-[assembly: AssemblyFileVersion("0.1.0.0")]
-[assembly: AssemblyInformationalVersion("0.1.0")]
+[assembly: AssemblyVersion("0.1.1.0")]
+[assembly: AssemblyFileVersion("0.1.1.0")]
+[assembly: AssemblyInformationalVersion("0.1.1")]
 
 namespace Netorious
 {
@@ -382,7 +382,8 @@ namespace Netorious
                 {
                     string p = Convert.ToString(act.Path ?? string.Empty);
                     string a = Convert.ToString(act.Arguments ?? string.Empty);
-                    if (string.Equals(p, exePath, StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(a))
+                    if (string.Equals(p, exePath, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(a.Trim(), "--tray", StringComparison.OrdinalIgnoreCase))
                     {
                         okPath = true;
                         break;
@@ -444,6 +445,7 @@ namespace Netorious
                 trig.UserId = identity;
                 dynamic act = td.Actions.Create(0); // TASK_ACTION_EXEC
                 act.Path = exePath;
+                act.Arguments = "--tray";
                 folder.RegisterTaskDefinition(TaskName, td, 6, null, null, 3);
                 try { folder.DeleteTask(LegacyTaskName, 0); } catch { }
                 return true;
@@ -1297,14 +1299,24 @@ namespace Netorious
         private int _propsTicks;
         private EventWaitHandle _wakeEvent;
         private RegisteredWaitHandle _wakeReg;
+        private readonly bool _startInTray;
+        private bool _allowShow;
+        private bool _workersStarted;
 
         public MainForm(AppConfig cfg, List<AdapterInfo> adapters, AdapterInfo left, AdapterInfo right, EventWaitHandle wakeEvent)
+            : this(cfg, adapters, left, right, wakeEvent, false)
+        {
+        }
+
+        public MainForm(AppConfig cfg, List<AdapterInfo> adapters, AdapterInfo left, AdapterInfo right, EventWaitHandle wakeEvent, bool startInTray)
         {
             _cfg = cfg;
             _adapters = adapters;
             _left = left;
             _right = right;
             _wakeEvent = wakeEvent;
+            _startInTray = startInTray;
+            _allowShow = !startInTray;
             _theme = ThemePalette.LoadFromWindows();
 
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
@@ -1387,9 +1399,29 @@ namespace Netorious
             ApplyDwmChrome();
         }
 
+        protected override void SetVisibleCore(bool value)
+        {
+            if (_startInTray && !_allowShow)
+            {
+                if (!IsHandleCreated) CreateHandle();
+                value = false;
+                base.SetVisibleCore(value);
+                EnsureWorkersStarted();
+                return;
+            }
+            base.SetVisibleCore(value);
+        }
+
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
+            EnsureWorkersStarted();
+        }
+
+        private void EnsureWorkersStarted()
+        {
+            if (_workersStarted) return;
+            _workersStarted = true;
             StartWorkers();
         }
 
@@ -1933,6 +1965,7 @@ namespace Netorious
 
         private void ShowWidget()
         {
+            _allowShow = true;
             Rectangle vs = SystemInformation.VirtualScreen;
             if (Left < vs.Left || Left > vs.Right - Px(40) || Top < vs.Top || Top > vs.Bottom - Px(40))
             {
@@ -2353,10 +2386,12 @@ namespace Netorious
     internal static class Program
     {
         [STAThread]
-        private static void Main()
+        private static void Main(string[] args)
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+
+            bool startInTray = HasTrayFlag(args);
 
             // Ensure elevated privileges if launched without manifest (safety check)
             WindowsPrincipal wp = new WindowsPrincipal(WindowsIdentity.GetCurrent());
@@ -2367,6 +2402,7 @@ namespace Netorious
                     Process.Start(new ProcessStartInfo
                     {
                         FileName = Application.ExecutablePath,
+                        Arguments = startInTray ? "--tray" : string.Empty,
                         UseShellExecute = true,
                         Verb = "runas"
                     });
@@ -2390,7 +2426,10 @@ namespace Netorious
 
             if (!createdNew)
             {
-                try { if (wakeEvent != null) wakeEvent.Set(); } catch { }
+                if (!startInTray)
+                {
+                    try { if (wakeEvent != null) wakeEvent.Set(); } catch { }
+                }
                 try { if (wakeEvent != null) wakeEvent.Dispose(); } catch { }
                 try { if (mutex != null) mutex.Dispose(); } catch { }
                 return;
@@ -2441,7 +2480,7 @@ namespace Netorious
                 cfg.LeftAlias = left.Name;
                 cfg.RightAlias = right.Name;
 
-                using (MainForm form = new MainForm(cfg, adapters, left, right, wakeEvent))
+                using (MainForm form = new MainForm(cfg, adapters, left, right, wakeEvent, startInTray))
                 {
                     Application.Run(form);
                 }
@@ -2451,6 +2490,26 @@ namespace Netorious
                 try { if (wakeEvent != null) wakeEvent.Dispose(); } catch { }
                 try { if (mutex != null) { mutex.ReleaseMutex(); mutex.Dispose(); } } catch { }
             }
+        }
+
+        private static bool HasTrayFlag(string[] args)
+        {
+            if (args == null) return false;
+            foreach (string raw in args)
+            {
+                if (string.IsNullOrEmpty(raw)) continue;
+                string arg = raw.Trim();
+                if (string.Equals(arg, "--tray", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(arg, "-tray", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(arg, "/tray", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(arg, "--minimized", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(arg, "-minimized", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(arg, "/minimized", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 }

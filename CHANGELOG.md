@@ -5,6 +5,13 @@ All notable changes to **Netorious** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-05
+
+### Fixed
+- **Silent autostart in system tray**: Launching Netorious automatically with Windows (`--tray` argument registered in Task Scheduler) now starts minimized in the Windows system tray notification area instead of opening the desktop window on every login.
+- Existing `Start elevated with Windows` tasks are automatically updated to pass `--tray` on the next launch.
+- Fixed Inno Setup post-install **Launch Netorious** (`CreateProcess failed; code 740`) by launching with `runascurrentuser`.
+
 ## [0.1.0] - 2026-12-05
 
 ### Added

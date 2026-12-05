@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to publish (e.g. v0.1.0)'
+        description: 'Release tag to publish (e.g. v0.1.1)'
         required: true
-        default: 'v0.1.0'
+        default: 'v0.1.1'
         type: string
       prerelease:
         description: 'Mark release as a pre-release'
@@ -38,7 +38,7 @@ jobs:
             '${{ github.ref_name }}'
           }
           if ($tag -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
-            throw "Invalid release tag '$tag'. Expected semantic version tag such as v0.1.0."
+            throw "Invalid release tag '$tag'. Expected semantic version tag such as v0.1.1."
           }
           $version = $tag.TrimStart('v')
           $coreVersion = ($version -split '-')[0]
@@ -59,6 +59,10 @@ jobs:
           $cs = Get-Content -LiteralPath '.\Netorious.cs' -Raw -Encoding UTF8
           if ($cs -notmatch [regex]::Escape("AssemblyFileVersion(`"$core.0`")")) {
             throw "Netorious.cs AssemblyFileVersion does not match release version $core.0"
+          }
+          $man = Get-Content -LiteralPath '.\Netorious.manifest' -Raw -Encoding UTF8
+          if ($man -notmatch [regex]::Escape("version=`"$core.0`"")) {
+            throw "Netorious.manifest assemblyIdentity version does not match release version $core.0"
           }
 
       - name: Build standalone Netorious.exe
