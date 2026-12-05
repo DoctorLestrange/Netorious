@@ -148,25 +148,25 @@ jobs:
           $exeHash = (Get-FileHash -LiteralPath 'dist\Netorious.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
           $zipHash = (Get-FileHash -LiteralPath "dist\Netorious-$tag-win.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
 
-          $notes = @"
-## Netorious $tag
-
-Lightweight native Windows utility for instant network interface priority switching, live traffic monitoring, and connection health diagnostics.
-
-### Downloads
-- **`$setupName`** — Windows installer (Start Menu / optional Desktop shortcut, Add/Remove Programs uninstaller)
-- **`Netorious.exe`** — Standalone portable executable (`.NET Framework 4.x`, zero extra runtime install required on Windows 10/11)
-- **`Netorious-$tag-win.zip`** — Portable archive containing `Netorious.exe`, `Netorious Windows Icon.ico`, `README.md`, and `LICENSE`
-- **`SHA256SUMS.txt`** — SHA-256 checksums for verification
-
-### SHA-256 Checksums
-```text
-$setupHash  $setupName
-$exeHash  Netorious.exe
-$zipHash  Netorious-$tag-win.zip
-```
-"@
-          $notes | Set-Content -LiteralPath 'dist\RELEASE_NOTES.md' -Encoding UTF8
+          $lines = @(
+            "## Netorious $tag"
+            ''
+            'Lightweight native Windows utility for instant network interface priority switching, live traffic monitoring, and connection health diagnostics.'
+            ''
+            '### Downloads'
+            ("- **``$setupName``** — Windows installer (Start Menu / optional Desktop shortcut, Add/Remove Programs uninstaller)")
+            '- **`Netorious.exe`** — Standalone portable executable (`.NET Framework 4.x`, zero extra runtime install required on Windows 10/11)'
+            ("- **``Netorious-$tag-win.zip``** — Portable archive containing ``Netorious.exe``, ``Netorious Windows Icon.ico``, ``README.md``, and ``LICENSE``")
+            '- **`SHA256SUMS.txt`** — SHA-256 checksums for verification'
+            ''
+            '### SHA-256 Checksums'
+            '```text'
+            "$setupHash  $setupName"
+            "$exeHash  Netorious.exe"
+            "$zipHash  Netorious-$tag-win.zip"
+            '```'
+          )
+          $lines -join "`n" | Set-Content -LiteralPath 'dist\RELEASE_NOTES.md' -Encoding UTF8
 
       - name: Publish GitHub Release
         env:
