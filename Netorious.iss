@@ -56,7 +56,7 @@ Name: "{group}\{cm:UninstallProgram,Netorious}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Netorious"; Filename: "{app}\Netorious.exe"; IconFilename: "{app}\Netorious Windows Icon.ico"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\Netorious.exe"; Description: "{cm:LaunchProgram,Netorious}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Netorious.exe"; Description: "{cm:LaunchProgram,Netorious}"; Flags: nowait postinstall skipifsilent runascurrentuser
 
 [UninstallRun]
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""Netorious Autostart"" /F"; Flags: runhidden; RunOnceId: "RemoveAutostart"
