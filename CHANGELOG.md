@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.1.1] - 2026-12-05
 
 ### Fixed
+- **Instant first UI render (< 400 ms instead of 5–10 s)**: Replaced GDI+ `System.Drawing.Font` instantiation in `MainForm.OnPaint` (which triggered a ~5 s Windows `GdipCreateFontFamilyFromName` font-enumeration stall on the very first paint) with cached Win32 `HFONT` handles and a single batched `user32.DrawText` pass, plus silent background `Font` pre-warming for `SettingsDialog`.
 - **Silent autostart in system tray**: Launching Netorious automatically with Windows (`--tray` argument registered in Task Scheduler) now starts minimized in the Windows system tray notification area instead of opening the desktop window on every login.
 - Existing `Start elevated with Windows` tasks are automatically updated to pass `--tray` on the next launch.
 - Fixed Inno Setup post-install **Launch Netorious** (`CreateProcess failed; code 740`) by launching with `runascurrentuser`.

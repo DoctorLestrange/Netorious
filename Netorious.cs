@@ -138,6 +138,37 @@ namespace Netorious
             public byte DisableDefaultRoutes;
         }
 
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct LOGFONT
+        {
+            public int lfHeight;
+            public int lfWidth;
+            public int lfEscapement;
+            public int lfOrientation;
+            public int lfWeight;
+            public byte lfItalic;
+            public byte lfUnderline;
+            public byte lfStrikeOut;
+            public byte lfCharSet;
+            public byte lfOutPrecision;
+            public byte lfClipPrecision;
+            public byte lfQuality;
+            public byte lfPitchAndFamily;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string lfFaceName;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT { public int Left, Top, Right, Bottom; }
+
+        public const uint DT_LEFT         = 0x0000;
+        public const uint DT_CENTER       = 0x0001;
+        public const uint DT_RIGHT        = 0x0002;
+        public const uint DT_VCENTER      = 0x0004;
+        public const uint DT_SINGLELINE   = 0x0020;
+        public const uint DT_NOPREFIX     = 0x0800;
+        public const uint DT_END_ELLIPSIS = 0x8000;
+
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
         [DllImport("iphlpapi.dll")] public static extern void InitializeIpInterfaceEntry(ref MIB_IPINTERFACE_ROW row);
@@ -155,6 +186,25 @@ namespace Netorious
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
         public static extern uint ExtractIconEx(string lpszFile, int nIconIndex, out IntPtr phiconLarge, out IntPtr phiconSmall, uint nIcons);
         [DllImport("user32.dll")]   public static extern bool DestroyIcon(IntPtr hIcon);
+        [DllImport("gdi32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr CreateFontIndirect(ref LOGFONT lf);
+        [DllImport("gdi32.dll")]   public static extern IntPtr SelectObject(IntPtr hdc, IntPtr h);
+        [DllImport("gdi32.dll")]   public static extern bool DeleteObject(IntPtr h);
+        [DllImport("gdi32.dll")]   public static extern int SetBkMode(IntPtr hdc, int mode);
+        [DllImport("gdi32.dll")]   public static extern uint SetTextColor(IntPtr hdc, int color);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int DrawText(IntPtr hdc, string text, int cch, ref RECT rc, uint fmt);
+
+        public static IntPtr CreateHFont(float dpiY, string face, float pt, bool bold)
+        {
+            LOGFONT lf = new LOGFONT
+            {
+                lfHeight = -(int)Math.Round(pt * dpiY / 72f),
+                lfWeight = bold ? 700 : 400,
+                lfCharSet = 1,
+                lfQuality = 5, // CLEARTYPE_QUALITY
+                lfFaceName = face
+            };
+            return CreateFontIndirect(ref lf);
+        }
 
         public static IntPtr FindDialogByTitle(string fragment, int excludePid)
         {
@@ -1268,6 +1318,9 @@ namespace Netorious
 
         private ThemePalette _theme;
         private float _scale = 1f;
+        private float _dpiY = 96f;
+        private IntPtr _hfBrand, _hfHeaderGear, _hfHeaderMin, _hfPill, _hfPillBold;
+        private IntPtr _hfCardTitle, _hfCardGear, _hfCardIp, _hfCardLat, _hfSmall, _hfStatus;
         private HitTarget _hover = HitTarget.None;
         private bool _dragging = false;
         private Point _dragCursorStart;
@@ -1333,7 +1386,9 @@ namespace Netorious
             using (Graphics g = CreateGraphics())
             {
                 _scale = Math.Max(1f, g.DpiX / 96f);
+                _dpiY = g.DpiY > 0 ? g.DpiY : 96f;
             }
+            InitGdiFonts();
             ClientSize = new Size(Px(440), Px(214));
             ComputeLayoutRects();
             AnchorBottomRight();
@@ -1379,6 +1434,36 @@ namespace Netorious
 
         private int Px(float v) { return (int)Math.Round(v * _scale); }
         private float S(float v) { return v * _scale; }
+
+        private void InitGdiFonts()
+        {
+            _hfBrand      = NativeMethods.CreateHFont(_dpiY, "Segoe UI", 8.5f, true);
+            _hfHeaderGear = NativeMethods.CreateHFont(_dpiY, "Segoe UI Symbol", 10.5f, false);
+            _hfHeaderMin  = NativeMethods.CreateHFont(_dpiY, "Segoe UI Symbol", 9.5f, false);
+            _hfPill       = NativeMethods.CreateHFont(_dpiY, "Segoe UI", 8.8f, false);
+            _hfPillBold   = NativeMethods.CreateHFont(_dpiY, "Segoe UI", 8.8f, true);
+            _hfCardTitle  = NativeMethods.CreateHFont(_dpiY, "Segoe UI", 11f, true);
+            _hfCardGear   = NativeMethods.CreateHFont(_dpiY, "Segoe UI Symbol", 9f, false);
+            _hfCardIp     = NativeMethods.CreateHFont(_dpiY, "Segoe UI", 9f, false);
+            _hfCardLat    = NativeMethods.CreateHFont(_dpiY, "Segoe UI", 8.2f, false);
+            _hfSmall      = NativeMethods.CreateHFont(_dpiY, "Segoe UI", 7.8f, false);
+            _hfStatus     = NativeMethods.CreateHFont(_dpiY, "Segoe UI", 8.5f, false);
+        }
+
+        private void DisposeGdiFonts()
+        {
+            IntPtr[] handles = new IntPtr[]
+            {
+                _hfBrand, _hfHeaderGear, _hfHeaderMin, _hfPill, _hfPillBold,
+                _hfCardTitle, _hfCardGear, _hfCardIp, _hfCardLat, _hfSmall, _hfStatus
+            };
+            _hfBrand = _hfHeaderGear = _hfHeaderMin = _hfPill = _hfPillBold = IntPtr.Zero;
+            _hfCardTitle = _hfCardGear = _hfCardIp = _hfCardLat = _hfSmall = _hfStatus = IntPtr.Zero;
+            foreach (IntPtr h in handles)
+            {
+                if (h != IntPtr.Zero) { try { NativeMethods.DeleteObject(h); } catch { } }
+            }
+        }
 
         private void ApplyDwmChrome()
         {
@@ -1551,6 +1636,12 @@ namespace Netorious
 
             _probeThread = new Thread(ProbeLoop) { IsBackground = true, Name = "NetoriousProbe" };
             _probeThread.Start();
+
+            // Pre-warm System.Drawing.Font subsystem silently off UI thread so SettingsDialog opens instantly too
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try { using (Font f = new Font("Segoe UI", 9f)) { } } catch { }
+            });
 
             // Sync startup metric state & autostart silently after UI is already visible
             EnqueueWork(delegate
@@ -2115,7 +2206,6 @@ namespace Netorious
         {
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
             g.Clear(_theme.WindowBg);
 
             // Subtle 1px outer frame (visible on Win10 or crisp highlight on Win11)
@@ -2124,30 +2214,22 @@ namespace Netorious
                 g.DrawRectangle(outerPen, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
             }
 
-            // Header title & top-right buttons
-            using (Font brandFont = new Font("Segoe UI", 8.5f, FontStyle.Bold))
-            {
-                TextRenderer.DrawText(g, "NETORIOUS", brandFont,
-                    new Rectangle(Px(16), Px(12), Px(140), Px(20)), _theme.TextMuted,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
-            }
-            DrawHeaderButton(g, _rSettings, "\u2699", _hover == HitTarget.SettingsBtn, 10.5f);
-            DrawHeaderButton(g, _rMin, "\u2014", _hover == HitTarget.MinBtn, 9.5f);
+            // Header button hover backgrounds
+            DrawHeaderButtonBg(g, _rSettings, _hover == HitTarget.SettingsBtn);
+            DrawHeaderButtonBg(g, _rMin, _hover == HitTarget.MinBtn);
 
-            // Adapter cards
-            DrawAdapterCard(g, _rLeftCard, _rLeftProps, _left, _leftStatus,
-                _mode == SwitchMode.Left, _hover == HitTarget.LeftCard, _hover == HitTarget.LeftProps,
-                _metricsValid ? _liveLeftMetric : (int?)null);
-            DrawAdapterCard(g, _rRightCard, _rRightProps, _right, _rightStatus,
-                _mode == SwitchMode.Right, _hover == HitTarget.RightCard, _hover == HitTarget.RightProps,
-                _metricsValid ? _liveRightMetric : (int?)null);
+            // Adapter card backgrounds, borders, hover pills, and health dots
+            DrawAdapterCardShapes(g, _rLeftCard, _rLeftProps, _leftStatus,
+                _mode == SwitchMode.Left, _hover == HitTarget.LeftCard, _hover == HitTarget.LeftProps);
+            DrawAdapterCardShapes(g, _rRightCard, _rRightProps, _rightStatus,
+                _mode == SwitchMode.Right, _hover == HitTarget.RightCard, _hover == HitTarget.RightProps);
 
-            // Action buttons
-            DrawPillButton(g, _rAutoBtn, "Auto", _mode == SwitchMode.Auto, _hover == HitTarget.AutoBtn);
-            DrawPillButton(g, _rSwapBtn, "\u21C4  Swap", false, _hover == HitTarget.SwapBtn);
-            DrawPillButton(g, _rDnsBtn, "Flush DNS", false, _hover == HitTarget.DnsBtn);
+            // Action pill backgrounds and borders
+            DrawPillButtonBg(g, _rAutoBtn, _mode == SwitchMode.Auto, _hover == HitTarget.AutoBtn);
+            DrawPillButtonBg(g, _rSwapBtn, false, _hover == HitTarget.SwapBtn);
+            DrawPillButtonBg(g, _rDnsBtn, false, _hover == HitTarget.DnsBtn);
 
-            // Bottom status line
+            // Compute status line before entering native GDI text pass
             string statusText;
             Color statusColor = _theme.TextMuted;
             if (!string.IsNullOrEmpty(_transientStatus) && DateTime.UtcNow < _transientUntil)
@@ -2169,37 +2251,83 @@ namespace Netorious
                 statusText = string.Format("Priority: {0}  ({1} / {2})", activeLabel, _liveLeftMetric, _liveRightMetric);
             }
 
-            using (Font stFont = new Font("Segoe UI", 8.5f))
+            // Render all ClearType text in one batched Win32 DrawText pass (avoids GDI+ first-Font 5s stall)
+            IntPtr hdc = g.GetHdc();
+            int oldBk = 0;
+            IntPtr origFont = IntPtr.Zero;
+            IntPtr curFont = IntPtr.Zero;
+            try
             {
-                TextRenderer.DrawText(g, statusText, stFont,
+                oldBk = NativeMethods.SetBkMode(hdc, 1); // TRANSPARENT
+                const uint fCenter = NativeMethods.DT_CENTER | NativeMethods.DT_VCENTER | NativeMethods.DT_SINGLELINE | NativeMethods.DT_NOPREFIX;
+
+                DrawGdiText(hdc, ref origFont, ref curFont, _hfBrand, "NETORIOUS",
+                    new Rectangle(Px(16), Px(12), Px(140), Px(20)), _theme.TextMuted,
+                    NativeMethods.DT_LEFT | NativeMethods.DT_VCENTER | NativeMethods.DT_SINGLELINE | NativeMethods.DT_NOPREFIX);
+                DrawGdiText(hdc, ref origFont, ref curFont, _hfHeaderGear, "\u2699",
+                    Rectangle.Round(_rSettings), _hover == HitTarget.SettingsBtn ? _theme.TextPrimary : _theme.TextMuted, fCenter);
+                DrawGdiText(hdc, ref origFont, ref curFont, _hfHeaderMin, "\u2014",
+                    Rectangle.Round(_rMin), _hover == HitTarget.MinBtn ? _theme.TextPrimary : _theme.TextMuted, fCenter);
+
+                DrawAdapterCardText(hdc, ref origFont, ref curFont, _rLeftCard, _rLeftProps, _left, _leftStatus,
+                    _mode == SwitchMode.Left, _hover == HitTarget.LeftProps, _metricsValid ? _liveLeftMetric : (int?)null);
+                DrawAdapterCardText(hdc, ref origFont, ref curFont, _rRightCard, _rRightProps, _right, _rightStatus,
+                    _mode == SwitchMode.Right, _hover == HitTarget.RightProps, _metricsValid ? _liveRightMetric : (int?)null);
+
+                DrawGdiText(hdc, ref origFont, ref curFont, _mode == SwitchMode.Auto ? _hfPillBold : _hfPill, "Auto",
+                    Rectangle.Round(_rAutoBtn), _mode == SwitchMode.Auto ? _theme.Accent : _theme.TextPrimary, fCenter);
+                DrawGdiText(hdc, ref origFont, ref curFont, _hfPill, "\u21C4  Swap",
+                    Rectangle.Round(_rSwapBtn), _theme.TextPrimary, fCenter);
+                DrawGdiText(hdc, ref origFont, ref curFont, _hfPill, "Flush DNS",
+                    Rectangle.Round(_rDnsBtn), _theme.TextPrimary, fCenter);
+
+                DrawGdiText(hdc, ref origFont, ref curFont, _hfStatus, statusText,
                     new Rectangle(Px(16), (int)_rAutoBtn.Bottom + Px(6), ClientSize.Width - Px(32), Px(22)),
-                    statusColor, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+                    statusColor, NativeMethods.DT_CENTER | NativeMethods.DT_VCENTER | NativeMethods.DT_SINGLELINE | NativeMethods.DT_NOPREFIX | NativeMethods.DT_END_ELLIPSIS);
+            }
+            finally
+            {
+                if (origFont != IntPtr.Zero) NativeMethods.SelectObject(hdc, origFont);
+                if (oldBk != 0) NativeMethods.SetBkMode(hdc, oldBk);
+                g.ReleaseHdc(hdc);
             }
         }
 
-        private void DrawHeaderButton(Graphics g, RectangleF r, string glyph, bool hovered, float fontPt)
+        private static void DrawGdiText(IntPtr hdc, ref IntPtr origFont, ref IntPtr curFont, IntPtr hFont,
+            string text, Rectangle bounds, Color color, uint flags)
         {
-            if (hovered)
+            if (string.IsNullOrEmpty(text) || hFont == IntPtr.Zero) return;
+            if (curFont != hFont)
             {
-                using (GraphicsPath gp = RoundedRect(r, S(6)))
-                using (SolidBrush br = new SolidBrush(_theme.BtnHoverBg))
-                {
-                    g.FillPath(br, gp);
-                }
+                IntPtr prev = NativeMethods.SelectObject(hdc, hFont);
+                if (origFont == IntPtr.Zero) origFont = prev;
+                curFont = hFont;
             }
-            using (Font f = new Font("Segoe UI Symbol", fontPt))
+            NativeMethods.SetTextColor(hdc, ColorTranslator.ToWin32(color));
+            NativeMethods.RECT rc = new NativeMethods.RECT
             {
-                Color fg = hovered ? _theme.TextPrimary : _theme.TextMuted;
-                TextRenderer.DrawText(g, glyph, f, Rectangle.Round(r), fg,
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                Left = bounds.Left,
+                Top = bounds.Top,
+                Right = bounds.Right,
+                Bottom = bounds.Bottom
+            };
+            NativeMethods.DrawText(hdc, text, -1, ref rc, flags);
+        }
+
+        private void DrawHeaderButtonBg(Graphics g, RectangleF r, bool hovered)
+        {
+            if (!hovered) return;
+            using (GraphicsPath gp = RoundedRect(r, S(6)))
+            using (SolidBrush br = new SolidBrush(_theme.BtnHoverBg))
+            {
+                g.FillPath(br, gp);
             }
         }
 
-        private void DrawPillButton(Graphics g, RectangleF r, string text, bool active, bool hovered)
+        private void DrawPillButtonBg(Graphics g, RectangleF r, bool active, bool hovered)
         {
             Color bg = active ? _theme.BtnActiveBg : (hovered ? _theme.BtnHoverBg : _theme.BtnBg);
             Color border = active ? _theme.CardActiveBorder : _theme.CardBorder;
-            Color fg = active ? _theme.Accent : _theme.TextPrimary;
 
             using (GraphicsPath gp = RoundedRect(r, S(8)))
             using (SolidBrush br = new SolidBrush(bg))
@@ -2208,15 +2336,10 @@ namespace Netorious
                 g.FillPath(br, gp);
                 g.DrawPath(pen, gp);
             }
-            using (Font f = new Font("Segoe UI", 8.8f, active ? FontStyle.Bold : FontStyle.Regular))
-            {
-                TextRenderer.DrawText(g, text, f, Rectangle.Round(r), fg,
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-            }
         }
 
-        private void DrawAdapterCard(Graphics g, RectangleF r, RectangleF rProps, AdapterInfo ad,
-            AdapterStatus st, bool active, bool cardHovered, bool propsHovered, int? metric)
+        private void DrawAdapterCardShapes(Graphics g, RectangleF r, RectangleF rProps,
+            AdapterStatus st, bool active, bool cardHovered, bool propsHovered)
         {
             Color bg = active ? _theme.CardActiveBg : (cardHovered ? _theme.CardHoverBg : _theme.CardBg);
             Color border = active ? _theme.CardActiveBorder : _theme.CardBorder;
@@ -2229,17 +2352,6 @@ namespace Netorious
                 g.DrawPath(pen, gp);
             }
 
-            // Title row
-            Rectangle titleRect = new Rectangle((int)r.Left + Px(12), (int)r.Top + Px(8),
-                                                (int)r.Width - Px(42), Px(24));
-            using (Font titleFont = new Font("Segoe UI", 11f, FontStyle.Bold))
-            {
-                TextRenderer.DrawText(g, ad.ShortLabel, titleFont, titleRect,
-                    active ? _theme.Accent : _theme.TextPrimary,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
-            }
-
-            // Properties gear inside card
             if (propsHovered)
             {
                 using (GraphicsPath gp = RoundedRect(rProps, S(4)))
@@ -2248,14 +2360,7 @@ namespace Netorious
                     g.FillPath(br, gp);
                 }
             }
-            using (Font gf = new Font("Segoe UI Symbol", 9f))
-            {
-                TextRenderer.DrawText(g, "\u2699", gf, Rectangle.Round(rProps),
-                    propsHovered ? _theme.TextPrimary : _theme.TextMuted,
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-            }
 
-            // Status dot + IP + Latency row
             float dotSize = S(11);
             float dotX = r.Left + S(12);
             float dotY = r.Top + S(42);
@@ -2272,49 +2377,56 @@ namespace Netorious
             {
                 g.FillEllipse(dbr, dotX, dotY, dotSize, dotSize);
             }
+        }
 
+        private void DrawAdapterCardText(IntPtr hdc, ref IntPtr origFont, ref IntPtr curFont,
+            RectangleF r, RectangleF rProps, AdapterInfo ad, AdapterStatus st,
+            bool active, bool propsHovered, int? metric)
+        {
+            const uint fLeftEll = NativeMethods.DT_LEFT | NativeMethods.DT_VCENTER | NativeMethods.DT_SINGLELINE | NativeMethods.DT_NOPREFIX | NativeMethods.DT_END_ELLIPSIS;
+            const uint fLeft = NativeMethods.DT_LEFT | NativeMethods.DT_VCENTER | NativeMethods.DT_SINGLELINE | NativeMethods.DT_NOPREFIX;
+            const uint fRight = NativeMethods.DT_RIGHT | NativeMethods.DT_VCENTER | NativeMethods.DT_SINGLELINE | NativeMethods.DT_NOPREFIX;
+            const uint fCenter = NativeMethods.DT_CENTER | NativeMethods.DT_VCENTER | NativeMethods.DT_SINGLELINE | NativeMethods.DT_NOPREFIX;
+
+            Rectangle titleRect = new Rectangle((int)r.Left + Px(12), (int)r.Top + Px(8), (int)r.Width - Px(42), Px(24));
+            DrawGdiText(hdc, ref origFont, ref curFont, _hfCardTitle, ad.ShortLabel, titleRect,
+                active ? _theme.Accent : _theme.TextPrimary, fLeftEll);
+
+            DrawGdiText(hdc, ref origFont, ref curFont, _hfCardGear, "\u2699", Rectangle.Round(rProps),
+                propsHovered ? _theme.TextPrimary : _theme.TextMuted, fCenter);
+
+            float dotSize = S(11);
+            float dotX = r.Left + S(12);
             string ipText = string.IsNullOrEmpty(st.IpAddress) ? "No link" : st.IpAddress;
             string latText = st.LatencyMs.HasValue ? (st.LatencyMs.Value + " ms") : string.Empty;
-            Rectangle ipRect = new Rectangle((int)(dotX + dotSize + S(6)), (int)r.Top + Px(36),
-                                             (int)r.Width - Px(92), Px(22));
-            using (Font ipFont = new Font("Segoe UI", 9f))
-            {
-                TextRenderer.DrawText(g, ipText, ipFont, ipRect, _theme.TextSecondary,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
-            }
+            Rectangle ipRect = new Rectangle((int)(dotX + dotSize + S(6)), (int)r.Top + Px(36), (int)r.Width - Px(92), Px(22));
+            DrawGdiText(hdc, ref origFont, ref curFont, _hfCardIp, ipText, ipRect, _theme.TextSecondary, fLeftEll);
+
             if (!string.IsNullOrEmpty(latText))
             {
                 Rectangle latRect = new Rectangle((int)r.Right - Px(58), (int)r.Top + Px(36), Px(48), Px(22));
-                using (Font latFont = new Font("Segoe UI", 8.2f))
-                {
-                    TextRenderer.DrawText(g, latText, latFont, latRect, _theme.TextMuted,
-                        TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
-                }
+                DrawGdiText(hdc, ref origFont, ref curFont, _hfCardLat, latText, latRect, _theme.TextMuted, fRight);
             }
 
-            // Bottom row: traffic & metric tag
             string dn = st.RxBytes.HasValue && !string.IsNullOrEmpty(st.IpAddress)
                 ? "\u2193" + NetworkEngine.FormatBytes(st.RxBytes.Value) : string.Empty;
             string up = st.TxBytes.HasValue && !string.IsNullOrEmpty(st.IpAddress)
                 ? "\u2191" + NetworkEngine.FormatBytes(st.TxBytes.Value) : string.Empty;
             int rowY = (int)r.Top + Px(64);
-            using (Font tf = new Font("Segoe UI", 7.8f))
+
+            if (!string.IsNullOrEmpty(dn))
             {
-                if (!string.IsNullOrEmpty(dn))
-                {
-                    TextRenderer.DrawText(g, dn, tf, new Rectangle((int)r.Left + Px(11), rowY, Px(66), Px(18)),
-                        _theme.RxGreen, TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
-                    TextRenderer.DrawText(g, up, tf, new Rectangle((int)r.Left + Px(78), rowY, Px(66), Px(18)),
-                        _theme.TxOrange, TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
-                }
-                if (metric.HasValue)
-                {
-                    string mBadge = active ? "Primary" : ("M:" + metric.Value);
-                    TextRenderer.DrawText(g, mBadge, tf,
-                        new Rectangle((int)r.Right - Px(54), rowY, Px(44), Px(18)),
-                        active ? _theme.Accent : _theme.TextMuted,
-                        TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
-                }
+                DrawGdiText(hdc, ref origFont, ref curFont, _hfSmall, dn,
+                    new Rectangle((int)r.Left + Px(11), rowY, Px(66), Px(18)), _theme.RxGreen, fLeft);
+                DrawGdiText(hdc, ref origFont, ref curFont, _hfSmall, up,
+                    new Rectangle((int)r.Left + Px(78), rowY, Px(66), Px(18)), _theme.TxOrange, fLeft);
+            }
+            if (metric.HasValue)
+            {
+                string mBadge = active ? "Primary" : ("M:" + metric.Value);
+                DrawGdiText(hdc, ref origFont, ref curFont, _hfSmall, mBadge,
+                    new Rectangle((int)r.Right - Px(54), rowY, Px(44), Px(18)),
+                    active ? _theme.Accent : _theme.TextMuted, fRight);
             }
         }
 
@@ -2343,6 +2455,7 @@ namespace Netorious
                 try { _probeWake.Set(); } catch { }
                 try { if (_wakeReg != null) _wakeReg.Unregister(null); } catch { }
                 try { _tray.Visible = false; _tray.Dispose(); } catch { }
+                DisposeGdiFonts();
                 try { if (_trayIcon != null && !ReferenceEquals(_trayIcon, _appIcon)) _trayIcon.Dispose(); } catch { }
                 try { if (_appIcon != null) _appIcon.Dispose(); } catch { }
                 try { _trayMenu.Dispose(); } catch { }
