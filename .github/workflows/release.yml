@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to publish (e.g. v0.1.1)'
+        description: 'Release tag to publish (e.g. v0.1.2)'
         required: true
-        default: 'v0.1.1'
+        default: 'v0.1.2'
         type: string
       prerelease:
         description: 'Mark release as a pre-release'
@@ -38,7 +38,7 @@ jobs:
             '${{ github.ref_name }}'
           }
           if ($tag -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
-            throw "Invalid release tag '$tag'. Expected semantic version tag such as v0.1.1."
+            throw "Invalid release tag '$tag'. Expected semantic version tag such as v0.1.2."
           }
           $version = $tag.TrimStart('v')
           $coreVersion = ($version -split '-')[0]
@@ -147,29 +147,40 @@ jobs:
         shell: pwsh
         run: |
           $tag = '${{ steps.meta.outputs.tag }}'
+          $coreVersion = '${{ steps.meta.outputs.core_version }}'
           $setupName = "Netorious-$tag-win-setup.exe"
           $setupHash = (Get-FileHash -LiteralPath "dist\$setupName" -Algorithm SHA256).Hash.ToLowerInvariant()
           $exeHash = (Get-FileHash -LiteralPath 'dist\Netorious.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
           $zipHash = (Get-FileHash -LiteralPath "dist\Netorious-$tag-win.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
 
-          $lines = @(
-            "## Netorious $tag"
-            ''
-            'Lightweight native Windows utility for instant network interface priority switching, live traffic monitoring, and connection health diagnostics.'
-            ''
-            '### Downloads'
-            ("- **``$setupName``** — Windows installer (Start Menu / optional Desktop shortcut, Add/Remove Programs uninstaller)")
-            '- **`Netorious.exe`** — Standalone portable executable (`.NET Framework 4.x`, zero extra runtime install required on Windows 10/11)'
-            ("- **``Netorious-$tag-win.zip``** — Portable archive containing ``Netorious.exe``, ``Netorious Windows Icon.ico``, ``README.md``, and ``LICENSE``")
-            '- **`SHA256SUMS.txt`** — SHA-256 checksums for verification'
-            ''
-            '### SHA-256 Checksums'
-            '```text'
-            "$setupHash  $setupName"
-            "$exeHash  Netorious.exe"
-            "$zipHash  Netorious-$tag-win.zip"
-            '```'
-          )
+          $cl = Get-Content -LiteralPath '.\CHANGELOG.md' -Raw -Encoding UTF8
+          $escVer = [regex]::Escape($coreVersion)
+          $changelogBody = ''
+          if ($cl -match "(?ms)^## \[$escVer\][^\r\n]*\r?\n(.*?)(?=^## \[|\z)") {
+            $changelogBody = $Matches[1].Trim()
+          }
+
+          $lines = New-Object System.Collections.Generic.List[string]
+          $lines.Add("## Netorious $tag")
+          $lines.Add('')
+          $lines.Add('Lightweight native Windows utility for instant network interface priority switching, live traffic monitoring, and connection health diagnostics.')
+          if (-not [string]::IsNullOrWhiteSpace($changelogBody)) {
+            $lines.Add('')
+            $lines.Add($changelogBody)
+          }
+          $lines.Add('')
+          $lines.Add('### Downloads')
+          $lines.Add("- **``$setupName``** — Windows installer (Start Menu / optional Desktop shortcut, Add/Remove Programs uninstaller)")
+          $lines.Add('- **`Netorious.exe`** — Standalone portable executable (`.NET Framework 4.x`, zero extra runtime install required on Windows 10/11)')
+          $lines.Add("- **``Netorious-$tag-win.zip``** — Portable archive containing ``Netorious.exe``, ``Netorious Windows Icon.ico``, ``README.md``, and ``LICENSE``")
+          $lines.Add('- **`SHA256SUMS.txt`** — SHA-256 checksums for verification')
+          $lines.Add('')
+          $lines.Add('### SHA-256 Checksums')
+          $lines.Add('```text')
+          $lines.Add("$setupHash  $setupName")
+          $lines.Add("$exeHash  Netorious.exe")
+          $lines.Add("$zipHash  Netorious-$tag-win.zip")
+          $lines.Add('```')
           $lines -join "`n" | Set-Content -LiteralPath 'dist\RELEASE_NOTES.md' -Encoding UTF8
 
       - name: Publish GitHub Release

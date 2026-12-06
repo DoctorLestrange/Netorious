@@ -5,10 +5,15 @@ All notable changes to **Netorious** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-06
+
+### Fixed
+- **Instant first UI render (`< 450 ms` warm launch instead of `5–10 s`)**: Eliminated the `5–10 s` first-paint delay on both manual launch and tray **Show Netorious** by replacing GDI+ `System.Drawing.Font` usage in `MainForm.OnPaint` (which triggered a ~5 s Windows `GdipCreateFontFamilyFromName` font enumeration stall on first paint) with cached Win32 `HFONT` handles and a single batched `user32.DrawText` ClearType pass.
+- Added silent background `System.Drawing.Font` pre-warming off the UI thread so opening **Settings** also stays responsive without delaying the main window.
+
 ## [0.1.1] - 2026-12-05
 
 ### Fixed
-- **Instant first UI render (< 400 ms instead of 5–10 s)**: Replaced GDI+ `System.Drawing.Font` instantiation in `MainForm.OnPaint` (which triggered a ~5 s Windows `GdipCreateFontFamilyFromName` font-enumeration stall on the very first paint) with cached Win32 `HFONT` handles and a single batched `user32.DrawText` pass, plus silent background `Font` pre-warming for `SettingsDialog`.
 - **Silent autostart in system tray**: Launching Netorious automatically with Windows (`--tray` argument registered in Task Scheduler) now starts minimized in the Windows system tray notification area instead of opening the desktop window on every login.
 - Existing `Start elevated with Windows` tasks are automatically updated to pass `--tray` on the next launch.
 - Fixed Inno Setup post-install **Launch Netorious** (`CreateProcess failed; code 740`) by launching with `runascurrentuser`.
