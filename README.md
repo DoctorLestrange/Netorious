@@ -12,7 +12,7 @@ If your PC has two network connections—such as Ethernet and Wi-Fi, two ISPs, o
 
 ## Highlights
 
-- **Built for speed** — compiled directly to a compact standalone native `.NET` WinForms executable (`~493 KB` with embedded multi-resolution icons) and zero scripting runtime overhead. Opens in well under half a second and never blocks the UI thread.
+- **Built for speed** — compiled directly to a compact standalone native `.NET` WinForms executable (`~500 KB` with embedded multi-resolution icons) and zero scripting runtime overhead. Opens in well under half a second and never blocks the UI thread.
 - **Click-to-switch adapter cards** — click either card to make that adapter primary (`InterfaceMetric`), or click **Auto** to hand metric control back to Windows (`AutomaticMetric`).
 - **Immediate route switching** — updates both IPv4 and IPv6 interface metrics and flushes the Windows DNS resolver cache and IP path/destination cache (`DnsFlushResolverCache` + `FlushIpPathTable`) so new connections switch right away.
 - **Live connectivity & traffic** — each card continuously checks real internet reachability in the background via a socket bound directly to that adapter's IP (`1.1.1.1:443`, fallback `8.8.8.8:443`), displaying:

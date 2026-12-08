@@ -90,6 +90,7 @@ namespace Netorious
         public int LowMetric = 9999;
         public string ActiveSide = "Left"; // Left | Right | Auto
         public bool Autostart = false;
+        public string SuppressedIpv6 = string.Empty;
     }
 
     internal static class NativeMethods
@@ -282,6 +283,9 @@ namespace Netorious
                                 bool autoVal;
                                 if (bool.TryParse(val, out autoVal)) cfg.Autostart = autoVal;
                                 break;
+                            case "SuppressedIpv6":
+                                cfg.SuppressedIpv6 = val;
+                                break;
                         }
                     }
                 }
@@ -334,6 +338,7 @@ namespace Netorious
             {
                 cfg.ActiveSide = "Left";
             }
+            NetworkEngine.SeedSuppressedIpv6(cfg.SuppressedIpv6);
             return cfg;
         }
 
@@ -346,7 +351,8 @@ namespace Netorious
                 HighMetric = cfg.HighMetric,
                 LowMetric = cfg.LowMetric,
                 ActiveSide = cfg.ActiveSide,
-                Autostart = cfg.Autostart
+                Autostart = cfg.Autostart,
+                SuppressedIpv6 = NetworkEngine.GetSuppressedIpv6Csv()
             };
         }
 
@@ -364,6 +370,7 @@ namespace Netorious
                     sb.AppendLine("LowMetric=" + cfg.LowMetric);
                     sb.AppendLine("ActiveSide=" + cfg.ActiveSide);
                     sb.AppendLine("Autostart=" + cfg.Autostart);
+                    sb.AppendLine("SuppressedIpv6=" + (NetworkEngine.GetSuppressedIpv6Csv() ?? string.Empty));
 
                     string tmp = IniPath + ".tmp." + Thread.CurrentThread.ManagedThreadId;
                     File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
@@ -718,6 +725,100 @@ namespace Netorious
         }
 
         private static bool _ipv4Boosted;
+        private static readonly object _suppressedLock = new object();
+        private static readonly HashSet<string> _suppressedIpv6Aliases = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        public static void SeedSuppressedIpv6(string csv)
+        {
+            lock (_suppressedLock)
+            {
+                _suppressedIpv6Aliases.Clear();
+                if (string.IsNullOrEmpty(csv)) return;
+                foreach (string part in csv.Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string s = part.Trim();
+                    if (!string.IsNullOrEmpty(s)) _suppressedIpv6Aliases.Add(s);
+                }
+            }
+        }
+
+        public static string GetSuppressedIpv6Csv()
+        {
+            lock (_suppressedLock)
+            {
+                if (_suppressedIpv6Aliases.Count == 0) return string.Empty;
+                string[] arr = new string[_suppressedIpv6Aliases.Count];
+                _suppressedIpv6Aliases.CopyTo(arr);
+                return string.Join(",", arr);
+            }
+        }
+
+        public static bool IsIpv6BindingEnabled(string alias)
+        {
+            if (string.IsNullOrEmpty(alias)) return false;
+            try
+            {
+                string esc = alias.Replace("'", "''");
+                using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
+                    @"\\.\root\StandardCimv2",
+                    "SELECT Enabled FROM MSFT_NetAdapterBindingSettingData WHERE Name = '" + esc + "' AND ComponentID = 'ms_tcpip6'"))
+                {
+                    foreach (ManagementObject obj in searcher.Get())
+                    {
+                        return obj["Enabled"] != null && Convert.ToBoolean(obj["Enabled"]);
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public static bool SetIpv6BindingEnabled(string alias, bool enabled)
+        {
+            if (string.IsNullOrEmpty(alias)) return false;
+            try
+            {
+                string esc = alias.Replace("'", "''");
+                using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
+                    @"\\.\root\StandardCimv2",
+                    "SELECT * FROM MSFT_NetAdapterBindingSettingData WHERE Name = '" + esc + "' AND ComponentID = 'ms_tcpip6'"))
+                {
+                    foreach (ManagementObject obj in searcher.Get())
+                    {
+                        bool cur = obj["Enabled"] != null && Convert.ToBoolean(obj["Enabled"]);
+                        if (cur == enabled) return true;
+                        obj.InvokeMethod(enabled ? "Enable" : "Disable", null);
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public static bool RestoreSuppressedIpv6Bindings(string keepSuppressedAlias)
+        {
+            List<string> toRestore = new List<string>();
+            lock (_suppressedLock)
+            {
+                foreach (string alias in _suppressedIpv6Aliases)
+                {
+                    if (!string.IsNullOrEmpty(keepSuppressedAlias) &&
+                        string.Equals(alias, keepSuppressedAlias, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    toRestore.Add(alias);
+                }
+            }
+            bool anyRestored = false;
+            foreach (string alias in toRestore)
+            {
+                if (SetIpv6BindingEnabled(alias, true)) anyRestored = true;
+                lock (_suppressedLock) { _suppressedIpv6Aliases.Remove(alias); }
+            }
+            return anyRestored;
+        }
 
         private static bool UpdateWmiInterfaceStore(uint ifIndex, bool auto, uint metric, string policyStore, ref Exception lastErr)
         {
@@ -952,16 +1053,41 @@ namespace Netorious
             catch { }
         }
 
-        public static void SyncIpv6FallbackPreference(uint primaryIdx, uint secondaryIdx, bool isAutoMode)
+        public static void SyncIpv6FallbackPreference(AdapterInfo primary, AdapterInfo secondary, bool isAutoMode)
         {
-            if (isAutoMode || primaryIdx == 0)
+            if (isAutoMode || primary == null || primary.IfIndex == 0)
             {
+                RestoreSuppressedIpv6Bindings(null);
                 RestoreIpv6PreferenceIfChanged();
                 return;
             }
-            bool priHasV6 = HasDefaultIpv6Route(primaryIdx);
-            bool otherHasV6 = (secondaryIdx != 0 && HasDefaultIpv6Route(secondaryIdx)) || AnyOtherDefaultIpv6Route(primaryIdx);
-            if (!priHasV6 && otherHasV6)
+
+            bool wasPrimarySuppressed = false;
+            lock (_suppressedLock)
+            {
+                wasPrimarySuppressed = _suppressedIpv6Aliases.Remove(primary.Name);
+            }
+            if (wasPrimarySuppressed)
+            {
+                SetIpv6BindingEnabled(primary.Name, true);
+            }
+
+            RestoreSuppressedIpv6Bindings(secondary != null ? secondary.Name : null);
+
+            bool priHasV6 = HasDefaultIpv6Route(primary.IfIndex);
+            if (!priHasV6 && !wasPrimarySuppressed && secondary != null && secondary.IfIndex != 0)
+            {
+                if (IsIpv6BindingEnabled(secondary.Name) && HasDefaultIpv6Route(secondary.IfIndex))
+                {
+                    if (SetIpv6BindingEnabled(secondary.Name, false))
+                    {
+                        lock (_suppressedLock) { _suppressedIpv6Aliases.Add(secondary.Name); }
+                    }
+                }
+            }
+
+            bool otherHasV6 = !priHasV6 && !wasPrimarySuppressed && AnyOtherDefaultIpv6Route(primary.IfIndex);
+            if (otherHasV6)
             {
                 if (!_ipv4Boosted)
                 {
@@ -1827,11 +1953,13 @@ namespace Netorious
                     }
                     else
                     {
-                        uint priIdx = _mode == SwitchMode.Left ? _left.IfIndex : _right.IfIndex;
+                        AdapterInfo pri = _mode == SwitchMode.Left ? _left : _right;
+                        AdapterInfo sec = _mode == SwitchMode.Left ? _right : _left;
                         int expL = _mode == SwitchMode.Left ? _cfg.HighMetric : _cfg.LowMetric;
                         int expR = _mode == SwitchMode.Left ? _cfg.LowMetric : _cfg.HighMetric;
                         needSync = !lm.Present || !rm.Present || lm.Auto || rm.Auto || lm.Metric != expL || rm.Metric != expR ||
-                                   NetworkEngine.ReadDefaultRouteMetric(priIdx) != 0;
+                                   NetworkEngine.ReadDefaultRouteMetric(pri.IfIndex) != 0 ||
+                                   (!NetworkEngine.HasDefaultIpv6Route(pri.IfIndex) && sec.IfIndex != 0 && NetworkEngine.HasDefaultIpv6Route(sec.IfIndex));
                     }
                     if (needSync)
                     {
@@ -1891,6 +2019,8 @@ namespace Netorious
                 MetricSnapshot lm = NetworkEngine.ReadInterfaceMetric(l.IfIndex);
                 MetricSnapshot rm = NetworkEngine.ReadInterfaceMetric(r.IfIndex);
                 uint bestIf = NetworkEngine.GetBestInterfaceForPublic();
+                bool lHasV6 = NetworkEngine.HasDefaultIpv6Route(l.IfIndex);
+                bool rHasV6 = NetworkEngine.HasDefaultIpv6Route(r.IfIndex);
 
                 if (!IsDisposed && IsHandleCreated)
                 {
@@ -1919,7 +2049,10 @@ namespace Netorious
                                     {
                                         uint secIdx = _mode == SwitchMode.Left ? r.IfIndex : l.IfIndex;
                                         string priIp = _mode == SwitchMode.Left ? ls.IpAddress : rs.IpAddress;
-                                        _routeConflict = (bestIf != 0 && bestIf == secIdx && !string.IsNullOrEmpty(priIp));
+                                        bool priV6 = _mode == SwitchMode.Left ? lHasV6 : rHasV6;
+                                        bool secV6 = _mode == SwitchMode.Left ? rHasV6 : lHasV6;
+                                        _routeConflict = !string.IsNullOrEmpty(priIp) &&
+                                                         ((bestIf != 0 && bestIf == secIdx) || (!priV6 && secV6));
                                     }
                                     UpdateTrayChecks();
                                 }
@@ -1954,12 +2087,14 @@ namespace Netorious
                         catch (Exception ex) { autoErr = ex; }
                     }
                     if (!anyOk) throw autoErr ?? new InvalidOperationException("No active adapter interface available to restore Auto mode.");
-                    NetworkEngine.SyncIpv6FallbackPreference(0, 0, true);
+                    NetworkEngine.SyncIpv6FallbackPreference(null, null, true);
                 }
                 else
                 {
-                    uint primaryIdx = targetMode == SwitchMode.Left ? left.IfIndex : right.IfIndex;
-                    uint secondaryIdx = targetMode == SwitchMode.Left ? right.IfIndex : left.IfIndex;
+                    AdapterInfo primary = targetMode == SwitchMode.Left ? left : right;
+                    AdapterInfo secondary = targetMode == SwitchMode.Left ? right : left;
+                    uint primaryIdx = primary.IfIndex;
+                    uint secondaryIdx = secondary.IfIndex;
                     NetworkEngine.ApplyMetric(primaryIdx, hi);
                     NetworkEngine.NormalizeDefaultRouteMetrics(primaryIdx, true);
 
@@ -1979,13 +2114,15 @@ namespace Netorious
                         }
                         catch { }
                     }
-                    NetworkEngine.SyncIpv6FallbackPreference(primaryIdx, secondaryIdx, false);
+                    NetworkEngine.SyncIpv6FallbackPreference(primary, secondary, false);
                 }
                 NetworkEngine.FlushCaches();
 
                 MetricSnapshot lm = NetworkEngine.ReadInterfaceMetric(left.IfIndex);
                 MetricSnapshot rm = NetworkEngine.ReadInterfaceMetric(right.IfIndex);
                 uint bestIf = NetworkEngine.GetBestInterfaceForPublic();
+                bool lHasV6 = NetworkEngine.HasDefaultIpv6Route(left.IfIndex);
+                bool rHasV6 = NetworkEngine.HasDefaultIpv6Route(right.IfIndex);
                 if (!IsDisposed && IsHandleCreated)
                 {
                     BeginInvoke(new Action(delegate
@@ -2006,7 +2143,10 @@ namespace Netorious
                         {
                             uint secIdx = targetMode == SwitchMode.Left ? right.IfIndex : left.IfIndex;
                             string priIp = targetMode == SwitchMode.Left ? _leftStatus.IpAddress : _rightStatus.IpAddress;
-                            _routeConflict = (bestIf != 0 && bestIf == secIdx && !string.IsNullOrEmpty(priIp));
+                            bool priV6 = targetMode == SwitchMode.Left ? lHasV6 : rHasV6;
+                            bool secV6 = targetMode == SwitchMode.Left ? rHasV6 : lHasV6;
+                            _routeConflict = !string.IsNullOrEmpty(priIp) &&
+                                             ((bestIf != 0 && bestIf == secIdx) || (!priV6 && secV6));
                         }
                         Invalidate();
                     }));
@@ -2687,7 +2827,13 @@ namespace Netorious
                 try { _probeWake.Set(); } catch { }
                 try { if (_wakeReg != null) _wakeReg.Unregister(null); } catch { }
                 try { _tray.Visible = false; _tray.Dispose(); } catch { }
-                try { NetworkEngine.RestoreIpv6PreferenceIfChanged(); } catch { }
+                try
+                {
+                    bool restoredAny = NetworkEngine.RestoreSuppressedIpv6Bindings(null);
+                    NetworkEngine.RestoreIpv6PreferenceIfChanged();
+                    if (restoredAny) ConfigStore.Save(ConfigStore.Snapshot(_cfg));
+                }
+                catch { }
                 DisposeGdiFonts();
                 try { if (_trayIcon != null && !ReferenceEquals(_trayIcon, _appIcon)) _trayIcon.Dispose(); } catch { }
                 try { if (_appIcon != null) _appIcon.Dispose(); } catch { }
