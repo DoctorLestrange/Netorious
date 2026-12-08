@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to publish (e.g. v0.2.1)'
+        description: 'Release tag to publish (e.g. v0.2.2)'
         required: true
-        default: 'v0.2.1'
+        default: 'v0.2.2'
         type: string
       prerelease:
         description: 'Mark release as a pre-release'
@@ -38,7 +38,7 @@ jobs:
             '${{ github.ref_name }}'
           }
           if ($tag -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
-            throw "Invalid release tag '$tag'. Expected semantic version tag such as v0.2.1."
+            throw "Invalid release tag '$tag'. Expected semantic version tag such as v0.2.2."
           }
           $version = $tag.TrimStart('v')
           $coreVersion = ($version -split '-')[0]

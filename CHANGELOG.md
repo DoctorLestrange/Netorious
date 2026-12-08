@@ -5,6 +5,13 @@ All notable changes to **Netorious** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-08
+
+### Fixed
+- **"Other" button stale adapter display**:
+  - Updated the main-screen **Other ▾** dropdown button (`ComputeLayoutRects` & `OnPaint`) to keep a clean, concise `"Other"` label alongside the dropdown chevron instead of retaining `"Other: <Adapter>"` text after an external adapter (such as USB RNDIS) is disconnected or unplugged.
+  - Updated `ProbeLoop` to re-resolve `_other` and `OtherAlias` from the current physical adapter list so disconnected/unplugged extra adapters are cleared immediately from internal state and hover tooltips while the popup menu continues to populate live available adapters.
+
 ## [0.2.1] - 2026-12-08
 
 ### Fixed
@@ -12,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `NetworkEngine.CheckAdapterFastConnected` / `HasAnyDefaultRoute` validation before applying priority: selecting a disconnected, disabled, or no-gateway adapter (such as an unconnected Wi-Fi interface) no longer demotes active connected adapters down to `9999` or overwrites `ActiveSide` in `config.ini`; instead, Netorious keeps the current working connection intact and shows a status/tray notice (`"<Adapter> is not connected — staying on <Active>"`).
   - Staggered secondary interface metrics (`effectiveLo`, `effectiveLo + 10`, ...) across 3+ physical adapters so secondary connected interfaces (e.g., Ethernet vs. USB RNDIS) never share identical `9999` metrics and cause Windows `GetBestInterfaceEx` to flip unpredictably between them.
   - Added `NetworkEngine.ResolveAutoMetricTies` in **Auto** mode: when Windows' automatic speed buckets assign the exact same `InterfaceMetric` (e.g., `25`) to both a faster non-tether adapter (Gigabit Ethernet) and a USB tethering/RNDIS adapter (`426 Mbps`), Netorious keeps `AutomaticMetric = Enabled` on all interfaces and assigns a small secondary `RouteMetric` (`5`, `10`, ...) on the slower/tethered tied routes so Windows routing and Netorious' active display consistently prefer wired Gigabit Ethernet instead of flipping onto RNDIS.
-  - Added monotonic `_switchEpoch` synchronization between `ProbeLoop`, `SwitchPriority`, and `ApplyModeInternal` (plus immediate `_other` probing, stale disconnected `_other` cleanup, and consistent `"Other ▾"` label rendering) so slow background probes or unplugged adapters never leave stale text or state behind, and ensured `Auto` status formatting remains consistent even when the active adapter is in the `Other` slot.
+  - Added monotonic `_switchEpoch` synchronization between `ProbeLoop`, `SwitchPriority`, and `ApplyModeInternal` (plus immediate `_other` probing and `_externalActiveAlias` refresh) so slow background probes can never overwrite newly switched UI state with stale active-adapter data, and ensured `Auto` status formatting remains consistent even when the active adapter is in the `Other` slot.
 
 ## [0.2.0] - 2026-12-08
 

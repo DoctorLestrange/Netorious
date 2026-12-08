@@ -25,9 +25,9 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("Netorious")]
 [assembly: AssemblyCompany("DoctorLestrange")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 DoctorLestrange")]
-[assembly: AssemblyVersion("0.2.1.0")]
-[assembly: AssemblyFileVersion("0.2.1.0")]
-[assembly: AssemblyInformationalVersion("0.2.1")]
+[assembly: AssemblyVersion("0.2.2.0")]
+[assembly: AssemblyFileVersion("0.2.2.0")]
+[assembly: AssemblyInformationalVersion("0.2.2")]
 
 namespace Netorious
 {

@@ -69,7 +69,7 @@ If your PC has two network connections—such as Ethernet and Wi-Fi, two ISPs, o
 
 ## Quick Start
 
-1. Download **`Netorious-v0.2.1-win-setup.exe`** (Windows installer), **`Netorious.exe`** (standalone portable executable), or **`Netorious-v0.2.1-win.zip`** from the [GitHub Releases](../../releases/latest) page (optional: verify against `SHA256SUMS.txt`).
+1. Download **`Netorious-v0.2.2-win-setup.exe`** (Windows installer), **`Netorious.exe`** (standalone portable executable), or **`Netorious-v0.2.2-win.zip`** from the [GitHub Releases](../../releases/latest) page (optional: verify against `SHA256SUMS.txt`).
 2. Double-click **`Netorious.exe`** and accept the UAC elevation prompt.
 3. Drag the card anywhere on screen (defaults to the bottom-right corner above the taskbar), click **—** to hide it to the system tray, or use **⚙ Settings → Exit** (or **Tray → Exit**) to close the app.
 
@@ -106,7 +106,7 @@ Netorious is a single-file C# WinForms application built using the `.NET Framewo
 | [Build.ps1](Build.ps1) / [Build.bat](Build.bat) | Compiles standalone `Netorious.exe` with `Netorious Windows Icon.ico` using built-in `csc.exe` |
 | [Netorious.iss](Netorious.iss) | Inno Setup 6 Windows installer script (used by automated releases) |
 | [Diag-Net.ps1](Diag-Net.ps1) | Optional read-only PowerShell routing and connection diagnostics script |
-| [CHANGELOG.md](CHANGELOG.md) | Release history (`v0.2.1`) |
+| [CHANGELOG.md](CHANGELOG.md) | Release history (`v0.2.2`) |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Build environment, coding constraints, and pull request guidelines |
 | [.github/workflows](.github/workflows) | GitHub Actions CI (`ci.yml`) and automated Release (`release.yml`) workflows |
 
