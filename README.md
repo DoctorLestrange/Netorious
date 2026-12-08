@@ -37,7 +37,7 @@ If your PC has two network connections—such as Ethernet and Wi-Fi, two ISPs, o
 │  │ ↓1.54 GB ↑152MB  Primary│     │ ↓210 MB ↑18 MB     9999 │    │
 │  └─────────────────────────┘     └─────────────────────────┘    │
 │                                                                 │
-│    [ Auto ]   [ Other: USB Teth... ▾ ]   [ ⇄ Swap ]  [Flush DNS]│
+│        [ Auto ]    [ Other | ▾ ]    [ ⇄ Swap ]   [ Flush DNS ]   │
 │                 Priority: Realtek 2.5G (25 / 9999)              │
 └─────────────────────────────────────────────────────────────────┘
 ```

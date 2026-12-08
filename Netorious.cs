@@ -2188,11 +2188,11 @@ namespace Netorious
             float btnH = S(30);
             if (_cfg.ShowOther)
             {
-                float btnGap = S(6);
-                float autoW = S(58);
-                float otherW = S(168);
-                float swapW = S(80);
-                float dnsW = S(88);
+                float btnGap = S(8);
+                float autoW = S(72);
+                float otherW = S(86);
+                float swapW = S(88);
+                float dnsW = S(96);
                 float totalBtnW = autoW + otherW + swapW + dnsW + btnGap * 3;
                 float startX = (w - totalBtnW) / 2f;
 
@@ -2492,7 +2492,14 @@ namespace Netorious
                     }
                 }
 
-                AdapterInfo matchedOther = o;
+                AdapterInfo matchedOther = (fresh != null && fresh.Count > 0)
+                    ? (FindOtherAdapter(fresh, o != null ? o.Name : null, l, r) ?? FirstUnusedAdapter(fresh, l, r))
+                    : o;
+                if (matchedOther != o)
+                {
+                    om = (matchedOther != null) ? NetworkEngine.ReadInterfaceMetric(matchedOther.IfIndex) : new MetricSnapshot();
+                    os = (matchedOther != null) ? NetworkEngine.ProbeAdapter(matchedOther.Name, allNics) : new AdapterStatus();
+                }
                 if (bestV4 != 0 && bestV4 != l.IfIndex && bestV4 != r.IfIndex && fresh != null)
                 {
                     foreach (AdapterInfo candidate in fresh)
@@ -2535,10 +2542,10 @@ namespace Netorious
                             bool epochCurrent = (probeEpoch == Interlocked.CompareExchange(ref _switchEpoch, 0, 0));
                             if (epochCurrent && DateTime.UtcNow >= _optimisticUntil)
                             {
-                                if (matchedOther != null)
+                                if (fresh != null && fresh.Count > 0)
                                 {
                                     _other = matchedOther;
-                                    _cfg.OtherAlias = matchedOther.Name;
+                                    _cfg.OtherAlias = (matchedOther != null) ? matchedOther.Name : string.Empty;
                                 }
                                 _actualActiveIf = bestV4;
                                 _actualV6If = bestV6;
@@ -3218,9 +3225,9 @@ namespace Netorious
                     case HitTarget.RightProps:  tip = "Open " + _right.Name + " properties"; break;
                     case HitTarget.AutoBtn:     tip = "Restore automatic Windows metrics"; break;
                     case HitTarget.OtherBox:
-                        tip = _other != null
-                            ? ("Other: " + _other.ShortLabel + " (" + _other.Name + ")\nClick to connect another adapter")
-                            : "Click to switch to another physical adapter";
+                        tip = (_other != null && _actualActiveIf != 0 && _actualActiveIf == _other.IfIndex)
+                            ? ("Active: " + _other.ShortLabel + " (" + _other.Name + ")\nClick to choose another physical adapter")
+                            : "Click to choose another physical adapter";
                         break;
                     case HitTarget.SwapBtn:     tip = "Swap Left and Right adapters"; break;
                     case HitTarget.DnsBtn:      tip = "Flush Windows DNS resolver cache"; break;
@@ -3443,20 +3450,18 @@ namespace Netorious
                 if (!_rOtherBox.IsEmpty)
                 {
                     int chevW = Px(20);
-                    string otherText = (_other != null) ? ("Other: " + _other.ShortLabel) : "Other";
                     Rectangle otherTextRect = new Rectangle(
-                        (int)_rOtherBox.Left + Px(9),
+                        (int)_rOtherBox.Left + Px(4),
                         (int)_rOtherBox.Top,
-                        Math.Max(Px(16), (int)_rOtherBox.Width - chevW - Px(10)),
+                        Math.Max(Px(16), (int)_rOtherBox.Width - chevW - Px(4)),
                         (int)_rOtherBox.Height);
                     Rectangle otherChevRect = new Rectangle(
                         (int)_rOtherBox.Right - chevW,
                         (int)_rOtherBox.Top,
                         chevW,
                         (int)_rOtherBox.Height);
-                    DrawGdiText(hdc, ref origFont, ref curFont, otherWin ? _hfPillBold : _hfPill, otherText,
-                        otherTextRect, otherWin ? _theme.Accent : _theme.TextPrimary,
-                        NativeMethods.DT_LEFT | NativeMethods.DT_VCENTER | NativeMethods.DT_SINGLELINE | NativeMethods.DT_NOPREFIX | NativeMethods.DT_END_ELLIPSIS);
+                    DrawGdiText(hdc, ref origFont, ref curFont, otherWin ? _hfPillBold : _hfPill, "Other",
+                        otherTextRect, otherWin ? _theme.Accent : _theme.TextPrimary, fCenter);
                     DrawGdiText(hdc, ref origFont, ref curFont, _hfPill, "\u25BE",
                         otherChevRect, otherWin ? _theme.Accent : (_hover == HitTarget.OtherBox ? _theme.TextPrimary : _theme.TextMuted),
                         fCenter);
