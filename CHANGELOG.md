@@ -5,6 +5,16 @@ All notable changes to **Netorious** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-08
+
+### Fixed
+- **USB Tethering (RNDIS) / Ethernet switching fix**:
+  - Updated `ApplyMetric` and `RestoreAutoMetric` to write both `ActiveStore` and `PersistentStore` in `MSFT_NetIPInterface`, preventing stale `9999` metrics in `PersistentStore` / Registry from sticking or leaking back into default routes.
+  - Added `NormalizeDefaultRouteMetrics` on `0.0.0.0/0` and `::/0` (`MSFT_NetRoute`) so leftover non-zero `RouteMetric` values (e.g. `9999`, giving `TOTAL = 10024`) on the prioritized adapter are cleared to `0` (`TOTAL = 25`), and secondary metrics automatically stay above `Primary.InterfaceMetric + Primary.RouteMetric`.
+  - Added session-scoped (`store=active`) IPv4 preference balancing (`SyncIpv6FallbackPreference`) when the prioritized adapter has no `::/0` IPv6 default route while the secondary/tethered adapter (such as Android RNDIS) advertises IPv6 `::/0`, restoring Windows defaults on **Auto** or app exit.
+  - Added live kernel route verification (`iphlpapi.dll` `GetBestInterface`) so Netorious reports an explicit route-override warning instead of falsely displaying `Priority` if Windows still selects the secondary interface.
+  - Automatically restores `Auto` metrics on replaced adapters when changing Left/Right slots in **Settings**.
+
 ## [0.1.2] - 2026-12-06
 
 ### Fixed

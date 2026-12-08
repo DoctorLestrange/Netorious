@@ -1,12 +1,12 @@
 ; Inno Setup 6 installer script for Netorious
-; Build locally or in CI with: iscc /DAppVersion=0.1.2 /DOutputName=Netorious-v0.1.2-win-setup Netorious.iss
+; Build locally or in CI with: iscc /DAppVersion=0.1.3 /DOutputName=Netorious-v0.1.3-win-setup Netorious.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.1.2"
+  #define AppVersion "0.1.3"
 #endif
 
 #ifndef OutputName
-  #define OutputName "Netorious-v0.1.2-win-setup"
+  #define OutputName "Netorious-v0.1.3-win-setup"
 #endif
 
 [Setup]

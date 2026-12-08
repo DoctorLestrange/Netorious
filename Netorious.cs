@@ -25,9 +25,9 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("Netorious")]
 [assembly: AssemblyCompany("DoctorLestrange")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 DoctorLestrange")]
-[assembly: AssemblyVersion("0.1.2.0")]
-[assembly: AssemblyFileVersion("0.1.2.0")]
-[assembly: AssemblyInformationalVersion("0.1.2")]
+[assembly: AssemblyVersion("0.1.3.0")]
+[assembly: AssemblyFileVersion("0.1.3.0")]
+[assembly: AssemblyInformationalVersion("0.1.3")]
 
 namespace Netorious
 {
@@ -175,6 +175,7 @@ namespace Netorious
         [DllImport("iphlpapi.dll")] public static extern uint GetIpInterfaceEntry(ref MIB_IPINTERFACE_ROW row);
         [DllImport("iphlpapi.dll")] public static extern uint SetIpInterfaceEntry(ref MIB_IPINTERFACE_ROW row);
         [DllImport("iphlpapi.dll")] public static extern uint FlushIpPathTable(ushort family);
+        [DllImport("iphlpapi.dll")] public static extern uint GetBestInterface(uint dwDestAddr, out uint pdwBestIfIndex);
         [DllImport("dnsapi.dll")]   public static extern bool DnsFlushResolverCache();
         [DllImport("dwmapi.dll")]   public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
         [DllImport("user32.dll")]   static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lp);
@@ -716,27 +717,37 @@ namespace Netorious
             return snap;
         }
 
-        public static void ApplyMetric(uint ifIndex, int metric)
-        {
-            if (ifIndex == 0) throw new InvalidOperationException("Adapter interface index is unavailable (adapter may be disabled).");
-            bool updated = false;
-            Exception lastErr = null;
+        private static bool _ipv4Boosted;
 
+        private static bool UpdateWmiInterfaceStore(uint ifIndex, bool auto, uint metric, string policyStore, ref Exception lastErr)
+        {
+            bool any = false;
             try
             {
-                using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
-                    @"\\.\root\StandardCimv2",
-                    "SELECT * FROM MSFT_NetIPInterface WHERE InterfaceIndex = " + ifIndex))
+                EnumerationOptions enumOpts = new EnumerationOptions();
+                if (!string.IsNullOrEmpty(policyStore))
                 {
-                    PutOptions opts = new PutOptions { Type = PutType.UpdateOnly };
+                    enumOpts.Context.Add("PolicyStore", policyStore);
+                }
+                PutOptions putOpts = new PutOptions { Type = PutType.UpdateOnly };
+                if (!string.IsNullOrEmpty(policyStore))
+                {
+                    putOpts.Context.Add("PolicyStore", policyStore);
+                }
+
+                using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
+                    new ManagementScope(@"\\.\root\StandardCimv2"),
+                    new ObjectQuery("SELECT * FROM MSFT_NetIPInterface WHERE InterfaceIndex = " + ifIndex),
+                    enumOpts))
+                {
                     foreach (ManagementObject obj in searcher.Get())
                     {
                         try
                         {
-                            obj["AutomaticMetric"] = (byte)0;
-                            obj["InterfaceMetric"] = (uint)metric;
-                            obj.Put(opts);
-                            updated = true;
+                            obj["AutomaticMetric"] = (byte)(auto ? 1 : 0);
+                            if (!auto) obj["InterfaceMetric"] = metric;
+                            obj.Put(putOpts);
+                            any = true;
                         }
                         catch (Exception ex) { lastErr = ex; }
                     }
@@ -746,8 +757,17 @@ namespace Netorious
             {
                 lastErr = ex;
             }
+            return any;
+        }
 
-            if (!updated)
+        public static void ApplyMetric(uint ifIndex, int metric)
+        {
+            if (ifIndex == 0) throw new InvalidOperationException("Adapter interface index is unavailable (adapter may be disabled).");
+            Exception lastErr = null;
+            bool updatedActive = UpdateWmiInterfaceStore(ifIndex, false, (uint)metric, null, ref lastErr);
+            UpdateWmiInterfaceStore(ifIndex, false, (uint)metric, "PersistentStore", ref lastErr);
+
+            if (!updatedActive)
             {
                 // Fallback via iphlpapi SetIpInterfaceEntry (IPv4/IPv6)
                 foreach (ushort family in new ushort[] { 2, 23 })
@@ -763,12 +783,12 @@ namespace Netorious
                         if (family == 2 && row.SitePrefixLength > 32) row.SitePrefixLength = 0;
                         if (family == 23 && row.SitePrefixLength > 128) row.SitePrefixLength = 0;
                         uint rc = NativeMethods.SetIpInterfaceEntry(ref row);
-                        if (rc == 0) updated = true;
+                        if (rc == 0) updatedActive = true;
                     }
                 }
             }
 
-            if (!updated)
+            if (!updatedActive)
             {
                 throw lastErr ?? new InvalidOperationException("Failed to set metric on interface index " + ifIndex);
             }
@@ -777,34 +797,11 @@ namespace Netorious
         public static void RestoreAutoMetric(uint ifIndex)
         {
             if (ifIndex == 0) throw new InvalidOperationException("Adapter interface index is unavailable (adapter may be disabled).");
-            bool updated = false;
             Exception lastErr = null;
+            bool updatedActive = UpdateWmiInterfaceStore(ifIndex, true, 0, null, ref lastErr);
+            UpdateWmiInterfaceStore(ifIndex, true, 0, "PersistentStore", ref lastErr);
 
-            try
-            {
-                using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
-                    @"\\.\root\StandardCimv2",
-                    "SELECT * FROM MSFT_NetIPInterface WHERE InterfaceIndex = " + ifIndex))
-                {
-                    PutOptions opts = new PutOptions { Type = PutType.UpdateOnly };
-                    foreach (ManagementObject obj in searcher.Get())
-                    {
-                        try
-                        {
-                            obj["AutomaticMetric"] = (byte)1;
-                            obj.Put(opts);
-                            updated = true;
-                        }
-                        catch (Exception ex) { lastErr = ex; }
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                lastErr = ex;
-            }
-
-            if (!updated)
+            if (!updatedActive)
             {
                 foreach (ushort family in new ushort[] { 2, 23 })
                 {
@@ -818,15 +815,185 @@ namespace Netorious
                         row.Metric = 0;
                         if (family == 2 && row.SitePrefixLength > 32) row.SitePrefixLength = 0;
                         if (family == 23 && row.SitePrefixLength > 128) row.SitePrefixLength = 0;
-                        if (NativeMethods.SetIpInterfaceEntry(ref row) == 0) updated = true;
+                        if (NativeMethods.SetIpInterfaceEntry(ref row) == 0) updatedActive = true;
                     }
                 }
             }
 
-            if (!updated)
+            if (!updatedActive)
             {
                 throw lastErr ?? new InvalidOperationException("Failed to restore automatic metric on interface index " + ifIndex);
             }
+        }
+
+        public static int ReadDefaultRouteMetric(uint ifIndex)
+        {
+            if (ifIndex == 0) return 0;
+            int maxMetric = 0;
+            try
+            {
+                using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
+                    @"\\.\root\StandardCimv2",
+                    "SELECT RouteMetric FROM MSFT_NetRoute WHERE InterfaceIndex = " + ifIndex +
+                    " AND (DestinationPrefix = '0.0.0.0/0' OR DestinationPrefix = '::/0')"))
+                {
+                    foreach (ManagementObject obj in searcher.Get())
+                    {
+                        try
+                        {
+                            int rm = obj["RouteMetric"] != null ? Convert.ToInt32(obj["RouteMetric"]) : 0;
+                            if (rm > maxMetric) maxMetric = rm;
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+            return maxMetric;
+        }
+
+        public static void NormalizeDefaultRouteMetrics(uint ifIndex, bool clearAllNonZero)
+        {
+            if (ifIndex == 0) return;
+            foreach (string store in new string[] { null, "PersistentStore" })
+            {
+                try
+                {
+                    EnumerationOptions enumOpts = new EnumerationOptions();
+                    if (!string.IsNullOrEmpty(store)) enumOpts.Context.Add("PolicyStore", store);
+                    PutOptions putOpts = new PutOptions { Type = PutType.UpdateOnly };
+                    if (!string.IsNullOrEmpty(store)) putOpts.Context.Add("PolicyStore", store);
+
+                    using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
+                        new ManagementScope(@"\\.\root\StandardCimv2"),
+                        new ObjectQuery("SELECT * FROM MSFT_NetRoute WHERE InterfaceIndex = " + ifIndex +
+                            " AND (DestinationPrefix = '0.0.0.0/0' OR DestinationPrefix = '::/0')"),
+                        enumOpts))
+                    {
+                        foreach (ManagementObject obj in searcher.Get())
+                        {
+                            try
+                            {
+                                int rm = obj["RouteMetric"] != null ? Convert.ToInt32(obj["RouteMetric"]) : 0;
+                                if ((clearAllNonZero && rm != 0) || (!clearAllNonZero && rm >= 500))
+                                {
+                                    obj["RouteMetric"] = (ushort)0;
+                                    obj.Put(putOpts);
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+
+        public static bool HasDefaultIpv6Route(uint ifIndex)
+        {
+            if (ifIndex == 0) return false;
+            try
+            {
+                using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
+                    @"\\.\root\StandardCimv2",
+                    "SELECT DestinationPrefix FROM MSFT_NetRoute WHERE InterfaceIndex = " + ifIndex +
+                    " AND DestinationPrefix = '::/0'"))
+                {
+                    foreach (ManagementObject obj in searcher.Get())
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static bool AnyOtherDefaultIpv6Route(uint excludeIfIndex)
+        {
+            try
+            {
+                using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
+                    @"\\.\root\StandardCimv2",
+                    "SELECT InterfaceIndex FROM MSFT_NetRoute WHERE DestinationPrefix = '::/0'"))
+                {
+                    foreach (ManagementObject obj in searcher.Get())
+                    {
+                        try
+                        {
+                            uint idx = obj["InterfaceIndex"] != null ? Convert.ToUInt32(obj["InterfaceIndex"]) : 0;
+                            if (idx != 0 && idx != excludeIfIndex) return true;
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static void RunNetshPrefixPolicy(int ipv4Precedence)
+        {
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo
+                {
+                    FileName = "netsh.exe",
+                    Arguments = "interface ipv6 set prefixpolicy ::ffff:0:0/96 " + ipv4Precedence + " 4 active",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden
+                };
+                using (Process p = Process.Start(psi))
+                {
+                    if (p != null) p.WaitForExit(2000);
+                }
+            }
+            catch { }
+        }
+
+        public static void SyncIpv6FallbackPreference(uint primaryIdx, uint secondaryIdx, bool isAutoMode)
+        {
+            if (isAutoMode || primaryIdx == 0)
+            {
+                RestoreIpv6PreferenceIfChanged();
+                return;
+            }
+            bool priHasV6 = HasDefaultIpv6Route(primaryIdx);
+            bool otherHasV6 = (secondaryIdx != 0 && HasDefaultIpv6Route(secondaryIdx)) || AnyOtherDefaultIpv6Route(primaryIdx);
+            if (!priHasV6 && otherHasV6)
+            {
+                if (!_ipv4Boosted)
+                {
+                    RunNetshPrefixPolicy(45);
+                    _ipv4Boosted = true;
+                }
+            }
+            else if (_ipv4Boosted)
+            {
+                RunNetshPrefixPolicy(35);
+                _ipv4Boosted = false;
+            }
+        }
+
+        public static void RestoreIpv6PreferenceIfChanged()
+        {
+            if (_ipv4Boosted)
+            {
+                RunNetshPrefixPolicy(35);
+                _ipv4Boosted = false;
+            }
+        }
+
+        public static uint GetBestInterfaceForPublic()
+        {
+            try
+            {
+                uint bestIdx = 0;
+                if (NativeMethods.GetBestInterface(0x08080808u, out bestIdx) == 0) return bestIdx;
+            }
+            catch { }
+            return 0;
         }
 
         public static void FlushCaches()
@@ -1312,6 +1479,7 @@ namespace Netorious
         private int _liveLeftMetric;
         private int _liveRightMetric;
         private bool _metricsValid = true;
+        private bool _routeConflict = false;
         private string _transientStatus = string.Empty;
         private DateTime _transientUntil = DateTime.MinValue;
         private DateTime _optimisticUntil = DateTime.MinValue;
@@ -1653,13 +1821,17 @@ namespace Netorious
                     bool needSync = false;
                     if (_mode == SwitchMode.Auto)
                     {
-                        needSync = !lm.Present || !rm.Present || !lm.Auto || !rm.Auto;
+                        needSync = !lm.Present || !rm.Present || !lm.Auto || !rm.Auto ||
+                                   NetworkEngine.ReadDefaultRouteMetric(_left.IfIndex) >= 500 ||
+                                   NetworkEngine.ReadDefaultRouteMetric(_right.IfIndex) >= 500;
                     }
                     else
                     {
+                        uint priIdx = _mode == SwitchMode.Left ? _left.IfIndex : _right.IfIndex;
                         int expL = _mode == SwitchMode.Left ? _cfg.HighMetric : _cfg.LowMetric;
                         int expR = _mode == SwitchMode.Left ? _cfg.LowMetric : _cfg.HighMetric;
-                        needSync = !lm.Present || !rm.Present || lm.Auto || rm.Auto || lm.Metric != expL || rm.Metric != expR;
+                        needSync = !lm.Present || !rm.Present || lm.Auto || rm.Auto || lm.Metric != expL || rm.Metric != expR ||
+                                   NetworkEngine.ReadDefaultRouteMetric(priIdx) != 0;
                     }
                     if (needSync)
                     {
@@ -1718,6 +1890,7 @@ namespace Netorious
                 AdapterStatus rs = NetworkEngine.ProbeAdapter(r.Name, allNics);
                 MetricSnapshot lm = NetworkEngine.ReadInterfaceMetric(l.IfIndex);
                 MetricSnapshot rm = NetworkEngine.ReadInterfaceMetric(r.IfIndex);
+                uint bestIf = NetworkEngine.GetBestInterfaceForPublic();
 
                 if (!IsDisposed && IsHandleCreated)
                 {
@@ -1738,6 +1911,16 @@ namespace Netorious
                                     if (lm.Auto && rm.Auto) _mode = SwitchMode.Auto;
                                     else _mode = (lm.Metric <= rm.Metric) ? SwitchMode.Left : SwitchMode.Right;
                                     if (_mode != SwitchMode.Auto) _lastSide = _mode;
+                                    if (_mode == SwitchMode.Auto)
+                                    {
+                                        _routeConflict = false;
+                                    }
+                                    else
+                                    {
+                                        uint secIdx = _mode == SwitchMode.Left ? r.IfIndex : l.IfIndex;
+                                        string priIp = _mode == SwitchMode.Left ? ls.IpAddress : rs.IpAddress;
+                                        _routeConflict = (bestIf != 0 && bestIf == secIdx && !string.IsNullOrEmpty(priIp));
+                                    }
                                     UpdateTrayChecks();
                                 }
                             }
@@ -1762,26 +1945,47 @@ namespace Netorious
                     foreach (uint idx in new uint[] { left.IfIndex, right.IfIndex })
                     {
                         if (idx == 0) continue;
-                        try { NetworkEngine.RestoreAutoMetric(idx); anyOk = true; }
+                        try
+                        {
+                            NetworkEngine.RestoreAutoMetric(idx);
+                            NetworkEngine.NormalizeDefaultRouteMetrics(idx, true);
+                            anyOk = true;
+                        }
                         catch (Exception ex) { autoErr = ex; }
                     }
                     if (!anyOk) throw autoErr ?? new InvalidOperationException("No active adapter interface available to restore Auto mode.");
+                    NetworkEngine.SyncIpv6FallbackPreference(0, 0, true);
                 }
                 else
                 {
                     uint primaryIdx = targetMode == SwitchMode.Left ? left.IfIndex : right.IfIndex;
                     uint secondaryIdx = targetMode == SwitchMode.Left ? right.IfIndex : left.IfIndex;
                     NetworkEngine.ApplyMetric(primaryIdx, hi);
+                    NetworkEngine.NormalizeDefaultRouteMetrics(primaryIdx, true);
+
+                    int remainingPrimaryRouteMetric = NetworkEngine.ReadDefaultRouteMetric(primaryIdx);
+                    int effectiveLo = lo;
+                    if (remainingPrimaryRouteMetric > 0 && effectiveLo <= hi + remainingPrimaryRouteMetric)
+                    {
+                        effectiveLo = hi + remainingPrimaryRouteMetric + 100;
+                    }
+
                     if (secondaryIdx != 0)
                     {
-                        try { NetworkEngine.ApplyMetric(secondaryIdx, lo); }
+                        try
+                        {
+                            NetworkEngine.ApplyMetric(secondaryIdx, effectiveLo);
+                            NetworkEngine.NormalizeDefaultRouteMetrics(secondaryIdx, false);
+                        }
                         catch { }
                     }
+                    NetworkEngine.SyncIpv6FallbackPreference(primaryIdx, secondaryIdx, false);
                 }
                 NetworkEngine.FlushCaches();
 
                 MetricSnapshot lm = NetworkEngine.ReadInterfaceMetric(left.IfIndex);
                 MetricSnapshot rm = NetworkEngine.ReadInterfaceMetric(right.IfIndex);
+                uint bestIf = NetworkEngine.GetBestInterfaceForPublic();
                 if (!IsDisposed && IsHandleCreated)
                 {
                     BeginInvoke(new Action(delegate
@@ -1793,6 +1997,16 @@ namespace Netorious
                         {
                             _liveLeftMetric = lm.Metric;
                             _liveRightMetric = rm.Metric;
+                        }
+                        if (targetMode == SwitchMode.Auto)
+                        {
+                            _routeConflict = false;
+                        }
+                        else
+                        {
+                            uint secIdx = targetMode == SwitchMode.Left ? right.IfIndex : left.IfIndex;
+                            string priIp = targetMode == SwitchMode.Left ? _leftStatus.IpAddress : _rightStatus.IpAddress;
+                            _routeConflict = (bestIf != 0 && bestIf == secIdx && !string.IsNullOrEmpty(priIp));
                         }
                         Invalidate();
                     }));
@@ -1923,6 +2137,9 @@ namespace Netorious
                                        !string.Equals(_cfg.RightAlias, dlg.SelectedRight, StringComparison.OrdinalIgnoreCase);
                 bool metricsChanged = (_cfg.HighMetric != dlg.HighMetric || _cfg.LowMetric != dlg.LowMetric);
 
+                uint oldLeftIdx = _left != null ? _left.IfIndex : 0;
+                uint oldRightIdx = _right != null ? _right.IfIndex : 0;
+
                 _cfg.LeftAlias = dlg.SelectedLeft;
                 _cfg.RightAlias = dlg.SelectedRight;
                 _cfg.HighMetric = dlg.HighMetric;
@@ -1931,6 +2148,15 @@ namespace Netorious
 
                 _left = FindAdapter(_adapters, _cfg.LeftAlias) ?? _adapters[0];
                 _right = FindAdapter(_adapters, _cfg.RightAlias) ?? _adapters[1];
+
+                if (oldLeftIdx != 0 && oldLeftIdx != _left.IfIndex && oldLeftIdx != _right.IfIndex)
+                {
+                    EnqueueWork(delegate { try { NetworkEngine.RestoreAutoMetric(oldLeftIdx); NetworkEngine.NormalizeDefaultRouteMetrics(oldLeftIdx, true); } catch { } });
+                }
+                if (oldRightIdx != 0 && oldRightIdx != _left.IfIndex && oldRightIdx != _right.IfIndex)
+                {
+                    EnqueueWork(delegate { try { NetworkEngine.RestoreAutoMetric(oldRightIdx); NetworkEngine.NormalizeDefaultRouteMetrics(oldRightIdx, true); } catch { } });
+                }
 
                 bool autoOk = AutostartManager.SetEnabled(dlg.Autostart);
                 if (!autoOk && dlg.Autostart)
@@ -2245,6 +2471,12 @@ namespace Netorious
             {
                 statusText = string.Format("Auto mode (metrics {0} / {1})", _liveLeftMetric, _liveRightMetric);
             }
+            else if (_routeConflict)
+            {
+                string secLabel = _mode == SwitchMode.Left ? _right.ShortLabel : _left.ShortLabel;
+                statusText = "Route override: Windows prefers " + secLabel;
+                statusColor = _theme.AmberDot;
+            }
             else
             {
                 string activeLabel = _mode == SwitchMode.Left ? _left.ShortLabel : _right.ShortLabel;
@@ -2455,6 +2687,7 @@ namespace Netorious
                 try { _probeWake.Set(); } catch { }
                 try { if (_wakeReg != null) _wakeReg.Unregister(null); } catch { }
                 try { _tray.Visible = false; _tray.Dispose(); } catch { }
+                try { NetworkEngine.RestoreIpv6PreferenceIfChanged(); } catch { }
                 DisposeGdiFonts();
                 try { if (_trayIcon != null && !ReferenceEquals(_trayIcon, _appIcon)) _trayIcon.Dispose(); } catch { }
                 try { if (_appIcon != null) _appIcon.Dispose(); } catch { }
