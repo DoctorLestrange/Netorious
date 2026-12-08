@@ -10,6 +10,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Direct Settings access from taskbar tray menu**: Added a **Settings...** entry directly inside the tray icon right-click menu so you can configure adapters, metrics, autostart, and UI options without first opening the main widget.
 - **Hidden-owner dialog positioning**: When **Settings...** is opened from the tray while the main window is minimized, `OpenSettings` centers the dialog cleanly on screen with taskbar visibility, brings it to the foreground, and focuses the existing dialog cleanly if invoked again.
+- **Event-driven network change wakeup**: Subscribed to `NetworkChange.NetworkAddressChanged` / `NetworkAvailabilityChanged` for immediate UI refresh on link/IP changes while reducing steady-state background polling to `5 s`.
+
+### Fixed
+- **Prevented background cache flushes & redundant WMI route writes**:
+  - Restricted `ResolveAutoMetricTies` to IPv4 `0.0.0.0/0` `NetMgmt` routes (avoiding endless mismatch retries when IPv6 `RouterDiscovery` `::/0` routes exist) and stopped background `ProbeLoop` / silent startup sync from calling `FlushIpPathTable(0)` (`FlushIpPathTable` now runs only on explicit user switches or **Flush DNS**), preventing periodic OS-wide path/PMTU cache disruption.
+  - Made `UpdateWmiInterfaceStore` idempotent (skipping `Put()` when `AutomaticMetric` and `InterfaceMetric` already match) and stopped `StartWorkers` from forcing unnecessary startup re-sync when a secondary adapter is disabled.
+  - Scoped `AnyOtherDefaultIpv6Route` strictly to active physical adapters so VPN tunnels (e.g., Bitdefender VPN) or virtual interfaces do not trigger global IPv6 prefix-policy changes.
+  - Guarded `ProbeAdapter` against probing gateway-less interfaces, reduced socket timeouts with `LingerOption(true, 0)`, wrapped `ProbeLoop` in exception-safe recovery, and joined worker/probe threads cleanly during `Dispose()`.
 
 ## [0.2.2] - 2026-12-08
 
