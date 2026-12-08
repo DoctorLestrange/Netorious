@@ -24,7 +24,7 @@ body:
     id: version
     attributes:
       label: Netorious version
-      placeholder: v0.2.2
+      placeholder: v0.2.3
     validations:
       required: true
   - type: input

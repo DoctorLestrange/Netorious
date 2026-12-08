@@ -5,6 +5,12 @@ All notable changes to **Netorious** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2026-12-08
+
+### Added
+- **Direct Settings access from taskbar tray menu**: Added a **Settings...** entry directly inside the tray icon right-click menu so you can configure adapters, metrics, autostart, and UI options without first opening the main widget.
+- **Hidden-owner dialog positioning**: When **Settings...** is opened from the tray while the main window is minimized, `OpenSettings` centers the dialog cleanly on screen with taskbar visibility, brings it to the foreground, and focuses the existing dialog cleanly if invoked again.
+
 ## [0.2.2] - 2026-12-08
 
 ### Fixed

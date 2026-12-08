@@ -19,7 +19,7 @@ If your PC has two network connections—such as Ethernet and Wi-Fi, two ISPs, o
   - Status dot: **Green** (online), **Amber** (high latency ≥ 150 ms), **Red** (no internet), **Blue** (checking), **Grey** (no link)
   - Local IPv4 address and round-trip latency (`ms`)
   - Cumulative session/boot traffic (`↓` received / `↑` sent) and current interface metric
-- **System tray integration** — minimize to the notification area, click the tray icon to open the window, or right-click to switch directly to any physical adapter, switch to Auto, or flush DNS.
+- **System tray integration** — minimize to the notification area, click the tray icon to open the window, or right-click to switch directly to any physical adapter, switch to Auto, flush DNS, or open **Settings...**.
 - **Follows Windows theme & DPI** — adapts automatically to Windows dark or light mode (including live theme changes), uses native Windows 11 rounded corners, and scales cleanly across PerMonitorV2 DPI displays.
 - **Single-instance** — launching `Netorious.exe` while it is already running surfaces the existing window.
 
@@ -49,8 +49,8 @@ If your PC has two network connections—such as Ethernet and Wi-Fi, two ISPs, o
 - **Other ▾**: Quick dropdown switcher next to **Auto** to connect directly to a 3rd+ physical adapter (e.g., USB Tethering) without changing your main Left/Right cards (can be shown or hidden in **Settings**).
 - **⇄ Swap**: Swaps the Left and Right card positions.
 - **Flush DNS**: Clears the Windows DNS resolver cache instantly.
-- **— Minimize** (header): Hides the window to the system tray (single-click the tray icon or right-click **Show / Hide** to restore).
-- **⚙ Settings** (header):
+- **— Minimize** (header): Hides the window to the system tray (single-click the tray icon or right-click **Show Netorious** to restore).
+- **⚙ Settings** (header or tray right-click **Settings...**):
   - Choose which two physical adapters occupy the **Left** and **Right** slots (helpful on systems with 3+ physical NICs).
   - Toggle **Show 'Other' adapter switcher on main screen** to keep the compact 3-button layout or show the 4th **Other ▾** selector.
   - Customize **Priority** and **Secondary** metrics (defaults: `25` and `9999`).
@@ -69,7 +69,7 @@ If your PC has two network connections—such as Ethernet and Wi-Fi, two ISPs, o
 
 ## Quick Start
 
-1. Download **`Netorious-v0.2.2-win-setup.exe`** (Windows installer), **`Netorious.exe`** (standalone portable executable), or **`Netorious-v0.2.2-win.zip`** from the [GitHub Releases](../../releases/latest) page (optional: verify against `SHA256SUMS.txt`).
+1. Download **`Netorious-v0.2.3-win-setup.exe`** (Windows installer), **`Netorious.exe`** (standalone portable executable), or **`Netorious-v0.2.3-win.zip`** from the [GitHub Releases](../../releases/latest) page (optional: verify against `SHA256SUMS.txt`).
 2. Double-click **`Netorious.exe`** and accept the UAC elevation prompt.
 3. Drag the card anywhere on screen (defaults to the bottom-right corner above the taskbar), click **—** to hide it to the system tray, or use **⚙ Settings → Exit** (or **Tray → Exit**) to close the app.
 
@@ -106,7 +106,7 @@ Netorious is a single-file C# WinForms application built using the `.NET Framewo
 | [Build.ps1](Build.ps1) / [Build.bat](Build.bat) | Compiles standalone `Netorious.exe` with `Netorious Windows Icon.ico` using built-in `csc.exe` |
 | [Netorious.iss](Netorious.iss) | Inno Setup 6 Windows installer script (used by automated releases) |
 | [Diag-Net.ps1](Diag-Net.ps1) | Optional read-only PowerShell routing and connection diagnostics script |
-| [CHANGELOG.md](CHANGELOG.md) | Release history (`v0.2.2`) |
+| [CHANGELOG.md](CHANGELOG.md) | Release history (`v0.2.3`) |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Build environment, coding constraints, and pull request guidelines |
 | [.github/workflows](.github/workflows) | GitHub Actions CI (`ci.yml`) and automated Release (`release.yml`) workflows |
 

@@ -25,9 +25,9 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("Netorious")]
 [assembly: AssemblyCompany("DoctorLestrange")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 DoctorLestrange")]
-[assembly: AssemblyVersion("0.2.2.0")]
-[assembly: AssemblyFileVersion("0.2.2.0")]
-[assembly: AssemblyInformationalVersion("0.2.2")]
+[assembly: AssemblyVersion("0.2.3.0")]
+[assembly: AssemblyFileVersion("0.2.3.0")]
+[assembly: AssemblyInformationalVersion("0.2.3")]
 
 namespace Netorious
 {
@@ -1767,10 +1767,13 @@ namespace Netorious
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
-            Rectangle wa = (Owner != null) ? Screen.FromControl(Owner).WorkingArea : Screen.PrimaryScreen.WorkingArea;
+            Rectangle wa = (Owner != null && Owner.Visible)
+                ? Screen.FromControl(Owner).WorkingArea
+                : Screen.FromPoint(Cursor.Position).WorkingArea;
             int x = Math.Max(wa.Left + 8, Math.Min(Left, wa.Right - Width - 8));
             int y = Math.Max(wa.Top + 8, Math.Min(Top, wa.Bottom - Height - 8));
             Location = new Point(x, y);
+            Activate();
         }
 
         private void OnSaveClick(object sender, EventArgs e)
@@ -1932,7 +1935,8 @@ namespace Netorious
         private readonly NotifyIcon _tray = new NotifyIcon();
         private readonly ContextMenu _trayMenu = new ContextMenu();
         private readonly ContextMenu _otherMenu = new ContextMenu();
-        private MenuItem _miLeft, _miRight, _miAuto, _miDns, _miShow, _miExit;
+        private MenuItem _miLeft, _miRight, _miAuto, _miDns, _miShow, _miSettings, _miExit;
+        private SettingsDialog _activeSettingsDlg;
         private Icon _appIcon;
         private Icon _trayIcon;
 
@@ -2259,16 +2263,18 @@ namespace Netorious
             _miLeft  = new MenuItem("Prioritize " + _left.ShortLabel);
             _miRight = new MenuItem("Prioritize " + _right.ShortLabel);
             _miAuto  = new MenuItem("Auto metrics");
-            _miDns   = new MenuItem("Flush DNS");
-            _miShow  = new MenuItem("Show Netorious");
-            _miExit  = new MenuItem("Exit");
+            _miDns      = new MenuItem("Flush DNS");
+            _miShow     = new MenuItem("Show Netorious");
+            _miSettings = new MenuItem("Settings...");
+            _miExit     = new MenuItem("Exit");
 
-            _miLeft.Click  += delegate { SwitchPriority(SwitchMode.Left); };
-            _miRight.Click += delegate { SwitchPriority(SwitchMode.Right); };
-            _miAuto.Click  += delegate { SwitchPriority(SwitchMode.Auto); };
-            _miDns.Click   += delegate { FlushDnsNow(); };
-            _miShow.Click  += delegate { ShowWidget(); };
-            _miExit.Click  += delegate { Close(); };
+            _miLeft.Click     += delegate { SwitchPriority(SwitchMode.Left); };
+            _miRight.Click    += delegate { SwitchPriority(SwitchMode.Right); };
+            _miAuto.Click     += delegate { SwitchPriority(SwitchMode.Auto); };
+            _miDns.Click      += delegate { FlushDnsNow(); };
+            _miShow.Click     += delegate { ShowWidget(); };
+            _miSettings.Click += delegate { OpenSettings(); };
+            _miExit.Click     += delegate { Close(); };
 
             _trayMenu.Popup += delegate { RebuildTrayMenu(); };
             RebuildTrayMenu();
@@ -2336,6 +2342,7 @@ namespace Netorious
             _trayMenu.MenuItems.Add(_miDns);
             _trayMenu.MenuItems.Add(new MenuItem("-"));
             _trayMenu.MenuItems.Add(_miShow);
+            _trayMenu.MenuItems.Add(_miSettings);
             _trayMenu.MenuItems.Add(_miExit);
         }
 
@@ -2965,15 +2972,41 @@ namespace Netorious
 
         private void OpenSettings()
         {
+            if (_activeSettingsDlg != null && !_activeSettingsDlg.IsDisposed)
+            {
+                try { _activeSettingsDlg.Activate(); } catch { }
+                return;
+            }
+
             List<AdapterInfo> fresh = NetworkEngine.GetPhysicalAdapters();
             if (fresh.Count >= 2)
             {
                 _adapters = fresh;
                 DisambiguateLabels(_adapters);
             }
+
+            bool ownerVisible = Visible;
             using (SettingsDialog dlg = new SettingsDialog(_adapters, _cfg, _theme))
             {
-                DialogResult res = dlg.ShowDialog(this);
+                _activeSettingsDlg = dlg;
+                DialogResult res;
+                try
+                {
+                    if (ownerVisible)
+                    {
+                        res = dlg.ShowDialog(this);
+                    }
+                    else
+                    {
+                        dlg.StartPosition = FormStartPosition.CenterScreen;
+                        dlg.ShowInTaskbar = true;
+                        res = dlg.ShowDialog();
+                    }
+                }
+                finally
+                {
+                    _activeSettingsDlg = null;
+                }
                 if (dlg.ExitRequested)
                 {
                     Close();
