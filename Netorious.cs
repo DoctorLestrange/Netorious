@@ -59,6 +59,8 @@ namespace Netorious
         public bool IsUp;
         public bool IsWifi;
         public bool IsWired;
+        public bool IsTether;
+        public long SpeedBps;
         public uint IfIndex;
 
         public override string ToString()
@@ -654,11 +656,14 @@ namespace Netorious
                 bool isWifi = (nic.NetworkInterfaceType == NetworkInterfaceType.Wireless80211) ||
                               (mt == 9) ||
                               Regex.IsMatch(desc, @"Wi-?Fi|Wireless|802\.11", RegexOptions.IgnoreCase);
+                bool isTether = Regex.IsMatch(desc, @"RNDIS|Tether|CDC\s|NCM|MBIM|WWAN|Mobile|Phone|Android|iPhone", RegexOptions.IgnoreCase);
                 bool isWired = !isWifi && (nic.NetworkInterfaceType == NetworkInterfaceType.Ethernet ||
                                            nic.NetworkInterfaceType == NetworkInterfaceType.GigabitEthernet ||
                                            nic.NetworkInterfaceType == NetworkInterfaceType.FastEthernetT ||
                                            mt == 14 ||
                                            desc.IndexOf("Ethernet", StringComparison.OrdinalIgnoreCase) >= 0);
+                long speedBps = 0;
+                try { speedBps = nic.Speed; } catch { }
 
                 result.Add(new AdapterInfo
                 {
@@ -669,6 +674,8 @@ namespace Netorious
                     IsUp = (nic.OperationalStatus == OperationalStatus.Up),
                     IsWifi = isWifi,
                     IsWired = isWired,
+                    IsTether = isTether,
+                    SpeedBps = speedBps,
                     IfIndex = idx
                 });
             }
@@ -693,6 +700,7 @@ namespace Netorious
                             uint ifIdx = mo["InterfaceIndex"] != null ? Convert.ToUInt32(mo["InterfaceIndex"]) : 0;
                             string guid = Convert.ToString(mo["InterfaceGuid"] ?? string.Empty);
                             bool isWifi = Regex.IsMatch(desc, @"Wi-?Fi|Wireless|802\.11", RegexOptions.IgnoreCase);
+                            bool isTether = Regex.IsMatch(desc, @"RNDIS|Tether|CDC\s|NCM|MBIM|WWAN|Mobile|Phone|Android|iPhone", RegexOptions.IgnoreCase);
                             result.Add(new AdapterInfo
                             {
                                 Name = name,
@@ -702,6 +710,8 @@ namespace Netorious
                                 IsUp = false,
                                 IsWifi = isWifi,
                                 IsWired = !isWifi,
+                                IsTether = isTether,
+                                SpeedBps = 0,
                                 IfIndex = ifIdx
                             });
                         }
@@ -714,8 +724,12 @@ namespace Netorious
             {
                 int upCmp = b.IsUp.CompareTo(a.IsUp);
                 if (upCmp != 0) return upCmp;
+                int tetherCmp = a.IsTether.CompareTo(b.IsTether);
+                if (tetherCmp != 0) return tetherCmp;
                 int wiredCmp = b.IsWired.CompareTo(a.IsWired);
                 if (wiredCmp != 0) return wiredCmp;
+                int speedCmp = b.SpeedBps.CompareTo(a.SpeedBps);
+                if (speedCmp != 0) return speedCmp;
                 return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
             });
             return result;
@@ -988,7 +1002,7 @@ namespace Netorious
             return maxMetric;
         }
 
-        public static void NormalizeDefaultRouteMetrics(uint ifIndex, bool clearAllNonZero)
+        private static void UpdateDefaultRouteMetricCore(uint ifIndex, ushort targetMetric, int minExistingInclusive)
         {
             if (ifIndex == 0) return;
             foreach (string store in new string[] { null, "PersistentStore" })
@@ -1011,9 +1025,10 @@ namespace Netorious
                             try
                             {
                                 int rm = obj["RouteMetric"] != null ? Convert.ToInt32(obj["RouteMetric"]) : 0;
-                                if ((clearAllNonZero && rm != 0) || (!clearAllNonZero && rm >= 500))
+                                bool shouldUpdate = (minExistingInclusive >= 0) ? (rm >= minExistingInclusive) : (rm != targetMetric);
+                                if (shouldUpdate)
                                 {
-                                    obj["RouteMetric"] = (ushort)0;
+                                    obj["RouteMetric"] = targetMetric;
                                     obj.Put(putOpts);
                                 }
                             }
@@ -1023,6 +1038,82 @@ namespace Netorious
                 }
                 catch { }
             }
+        }
+
+        public static void NormalizeDefaultRouteMetrics(uint ifIndex, bool clearAllNonZero)
+        {
+            UpdateDefaultRouteMetricCore(ifIndex, 0, clearAllNonZero ? -1 : 500);
+        }
+
+        public static void SetDefaultRouteMetric(uint ifIndex, ushort routeMetric)
+        {
+            UpdateDefaultRouteMetricCore(ifIndex, routeMetric, -1);
+        }
+
+        public static bool ResolveAutoMetricTies(List<AdapterInfo> allPhysical, NetworkInterface[] allNics, AdapterInfo left, AdapterInfo right)
+        {
+            if (allPhysical == null || allPhysical.Count < 2) return false;
+            List<AdapterInfo> connected = new List<AdapterInfo>();
+            Dictionary<uint, int> autoMetrics = new Dictionary<uint, int>();
+            int minAuto = int.MaxValue;
+
+            foreach (AdapterInfo ad in allPhysical)
+            {
+                if (ad == null || string.IsNullOrEmpty(ad.Name)) continue;
+                uint idx;
+                string reason;
+                if (!CheckAdapterFastConnected(ad.Name, allNics, out idx, out reason)) continue;
+                uint useIdx = (idx != 0) ? idx : ad.IfIndex;
+                if (useIdx == 0) continue;
+                ad.IfIndex = useIdx;
+                MetricSnapshot ms = ReadInterfaceMetric(useIdx);
+                if (!ms.Present || !ms.Auto) continue;
+                connected.Add(ad);
+                autoMetrics[useIdx] = ms.Metric;
+                if (ms.Metric < minAuto) minAuto = ms.Metric;
+            }
+
+            if (connected.Count < 2) return false;
+            List<AdapterInfo> tiedTop = new List<AdapterInfo>();
+            foreach (AdapterInfo ad in connected)
+            {
+                if (autoMetrics[ad.IfIndex] == minAuto) tiedTop.Add(ad);
+            }
+            if (tiedTop.Count < 2) return false;
+
+            tiedTop.Sort(delegate(AdapterInfo a, AdapterInfo b)
+            {
+                int tetherCmp = a.IsTether.CompareTo(b.IsTether);
+                if (tetherCmp != 0) return tetherCmp;
+                int wiredCmp = b.IsWired.CompareTo(a.IsWired);
+                if (wiredCmp != 0) return wiredCmp;
+                int speedCmp = b.SpeedBps.CompareTo(a.SpeedBps);
+                if (speedCmp != 0) return speedCmp;
+                int slotA = (left != null && string.Equals(a.Name, left.Name, StringComparison.OrdinalIgnoreCase)) ? 0
+                          : ((right != null && string.Equals(a.Name, right.Name, StringComparison.OrdinalIgnoreCase)) ? 1 : 2);
+                int slotB = (left != null && string.Equals(b.Name, left.Name, StringComparison.OrdinalIgnoreCase)) ? 0
+                          : ((right != null && string.Equals(b.Name, right.Name, StringComparison.OrdinalIgnoreCase)) ? 1 : 2);
+                int slotCmp = slotA.CompareTo(slotB);
+                if (slotCmp != 0) return slotCmp;
+                return a.IfIndex.CompareTo(b.IfIndex);
+            });
+
+            bool changed = false;
+            if (ReadDefaultRouteMetric(tiedTop[0].IfIndex) != 0)
+            {
+                SetDefaultRouteMetric(tiedTop[0].IfIndex, 0);
+                changed = true;
+            }
+            for (int i = 1; i < tiedTop.Count; i++)
+            {
+                ushort desiredRm = (ushort)(i * 5);
+                if (ReadDefaultRouteMetric(tiedTop[i].IfIndex) != desiredRm)
+                {
+                    SetDefaultRouteMetric(tiedTop[i].IfIndex, desiredRm);
+                    changed = true;
+                }
+            }
+            return changed;
         }
 
         public static bool HasDefaultIpv6Route(uint ifIndex)
@@ -2389,6 +2480,18 @@ namespace Netorious
                 uint bestV4 = 0, bestV6 = 0;
                 NetworkEngine.GetBestInterfaces(out bestV4, out bestV6);
 
+                bool curAllAuto = lm.Present && rm.Present && lm.Auto && rm.Auto && (o == null || !om.Present || om.Auto);
+                if (curAllAuto && fresh != null && fresh.Count >= 2 &&
+                    DateTime.UtcNow >= _optimisticUntil &&
+                    probeEpoch == Interlocked.CompareExchange(ref _switchEpoch, 0, 0))
+                {
+                    if (NetworkEngine.ResolveAutoMetricTies(fresh, allNics, l, r))
+                    {
+                        NetworkEngine.FlushCaches();
+                        NetworkEngine.GetBestInterfaces(out bestV4, out bestV6);
+                    }
+                }
+
                 AdapterInfo matchedOther = o;
                 if (bestV4 != 0 && bestV4 != l.IfIndex && bestV4 != r.IfIndex && fresh != null)
                 {
@@ -2522,6 +2625,7 @@ namespace Netorious
                         catch (Exception ex) { autoErr = ex; }
                     }
                     if (!anyOk) throw autoErr ?? new InvalidOperationException("No active adapter interface available to restore Auto mode.");
+                    NetworkEngine.ResolveAutoMetricTies(allPhysical, allNics, left, right);
                     NetworkEngine.SyncIpv6FallbackPreference(null, allPhysical, true);
                 }
                 else
@@ -2750,6 +2854,7 @@ namespace Netorious
             }
             else
             {
+                _actualActiveIf = 0;
                 _cfg.ActiveSide = "Auto";
             }
 
@@ -3287,6 +3392,12 @@ namespace Netorious
                 statusText = "Route override: Windows prefers " + prefName;
                 statusColor = _theme.AmberDot;
             }
+            else if (_mode == SwitchMode.Auto)
+            {
+                statusText = !string.IsNullOrEmpty(actualName)
+                    ? string.Format("Auto: {0} active ({1} / {2})", actualName, _liveLeftMetric, _liveRightMetric)
+                    : string.Format("Auto mode (metrics {0} / {1})", _liveLeftMetric, _liveRightMetric);
+            }
             else if (otherWin && _other != null)
             {
                 statusText = string.Format("Active: {0}  (M:{1} | {2}/{3})", _other.ShortLabel, _liveOtherMetric, _liveLeftMetric, _liveRightMetric);
@@ -3294,12 +3405,6 @@ namespace Netorious
             else if (externalWin)
             {
                 statusText = string.Format("Active: {0}  ({1} / {2})", _externalActiveAlias, _liveLeftMetric, _liveRightMetric);
-            }
-            else if (_mode == SwitchMode.Auto)
-            {
-                statusText = !string.IsNullOrEmpty(actualName)
-                    ? string.Format("Auto: {0} active ({1} / {2})", actualName, _liveLeftMetric, _liveRightMetric)
-                    : string.Format("Auto mode (metrics {0} / {1})", _liveLeftMetric, _liveRightMetric);
             }
             else if (!string.IsNullOrEmpty(actualName))
             {
