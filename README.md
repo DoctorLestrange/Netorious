@@ -97,6 +97,33 @@ Netorious is a single-file C# WinForms application built using the `.NET Framewo
 
 ### Repository Files
 
+```text
+Netorious/
+├── .github/
+│   ├── ISSUE_TEMPLATE/
+│   │   ├── bug_report.yml
+│   │   └── feature_request.yml
+│   ├── workflows/
+│   │   ├── ci.yml
+│   │   └── release.yml
+│   └── PULL_REQUEST_TEMPLATE.md
+├── .gitattributes
+├── .gitignore
+├── Build.bat
+├── Build.ps1
+├── CHANGELOG.md
+├── CONTRIBUTING.md
+├── Diag-Net.ps1
+├── LICENSE
+├── Netorious Logo Icon with Background.svg
+├── Netorious Logo Icon.svg
+├── Netorious Windows Icon.ico
+├── Netorious.cs
+├── Netorious.iss
+├── Netorious.manifest
+└── README.md
+```
+
 | File | Purpose |
 |------|---------|
 | [Netorious.cs](Netorious.cs) | Complete C# application source (UI, probe loop, metric switcher, tray, settings) |
