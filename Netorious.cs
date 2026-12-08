@@ -25,9 +25,9 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("Netorious")]
 [assembly: AssemblyCompany("DoctorLestrange")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 DoctorLestrange")]
-[assembly: AssemblyVersion("0.2.0.0")]
-[assembly: AssemblyFileVersion("0.2.0.0")]
-[assembly: AssemblyInformationalVersion("0.2.0")]
+[assembly: AssemblyVersion("0.2.1.0")]
+[assembly: AssemblyFileVersion("0.2.1.0")]
+[assembly: AssemblyInformationalVersion("0.2.1")]
 
 namespace Netorious
 {
@@ -1294,6 +1294,111 @@ namespace Netorious
             return st;
         }
 
+        public static bool CheckAdapterFastConnected(string alias, NetworkInterface[] allNics, out uint resolvedIfIndex, out string reason)
+        {
+            resolvedIfIndex = 0;
+            reason = string.Empty;
+            if (string.IsNullOrEmpty(alias))
+            {
+                reason = "is unavailable";
+                return false;
+            }
+            if (allNics == null)
+            {
+                try { allNics = NetworkInterface.GetAllNetworkInterfaces(); }
+                catch
+                {
+                    reason = "network state could not be read";
+                    return false;
+                }
+            }
+
+            NetworkInterface nic = null;
+            foreach (NetworkInterface n in allNics)
+            {
+                if (string.Equals(n.Name, alias, StringComparison.OrdinalIgnoreCase))
+                {
+                    nic = n;
+                    break;
+                }
+            }
+
+            if (nic == null || nic.OperationalStatus != OperationalStatus.Up)
+            {
+                reason = "is not connected";
+                return false;
+            }
+
+            try
+            {
+                IPInterfaceProperties props = nic.GetIPProperties();
+                if (nic.Supports(NetworkInterfaceComponent.IPv4))
+                    resolvedIfIndex = (uint)props.GetIPv4Properties().Index;
+                else if (nic.Supports(NetworkInterfaceComponent.IPv6))
+                    resolvedIfIndex = (uint)props.GetIPv6Properties().Index;
+
+                bool hasUsableIp = false;
+                foreach (UnicastIPAddressInformation ua in props.UnicastAddresses)
+                {
+                    if (ua.Address == null) continue;
+                    if (ua.Address.AddressFamily == AddressFamily.InterNetwork)
+                    {
+                        if (!ua.Address.ToString().StartsWith("169.254.", StringComparison.Ordinal))
+                        {
+                            hasUsableIp = true;
+                            break;
+                        }
+                    }
+                    else if (ua.Address.AddressFamily == AddressFamily.InterNetworkV6 && !ua.Address.IsIPv6LinkLocal)
+                    {
+                        hasUsableIp = true;
+                        break;
+                    }
+                }
+
+                if (!hasUsableIp)
+                {
+                    reason = "has no IP address";
+                    return false;
+                }
+
+                if (props.GatewayAddresses == null || props.GatewayAddresses.Count == 0)
+                {
+                    if (resolvedIfIndex == 0 || (!HasAnyDefaultRoute(resolvedIfIndex)))
+                    {
+                        reason = "has no active connection";
+                        return false;
+                    }
+                }
+                return true;
+            }
+            catch
+            {
+                reason = "is not connected";
+                return false;
+            }
+        }
+
+        public static bool HasAnyDefaultRoute(uint ifIndex)
+        {
+            if (ifIndex == 0) return false;
+            try
+            {
+                using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
+                    @"\\.\root\StandardCimv2",
+                    "SELECT DestinationPrefix FROM MSFT_NetRoute WHERE InterfaceIndex = " + ifIndex +
+                    " AND (DestinationPrefix = '0.0.0.0/0' OR DestinationPrefix = '::/0')"))
+                {
+                    foreach (ManagementObject obj in searcher.Get())
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
         public static uint TryResolveIfIndex(string alias, NetworkInterface[] allNics)
         {
             if (string.IsNullOrEmpty(alias) || allNics == null) return 0;
@@ -1711,8 +1816,10 @@ namespace Netorious
         private bool _metricsValid = true;
         private bool _routeConflict = false;
         private string _transientStatus = string.Empty;
+        private Color _transientColor;
         private DateTime _transientUntil = DateTime.MinValue;
         private DateTime _optimisticUntil = DateTime.MinValue;
+        private int _switchEpoch = 0;
 
         private ThemePalette _theme;
         private float _scale = 1f;
@@ -1837,6 +1944,35 @@ namespace Netorious
             {
                 _actualActiveIf = (_mode == SwitchMode.Left) ? _left.IfIndex
                     : (_mode == SwitchMode.Right ? _right.IfIndex : (_other != null ? _other.IfIndex : 0));
+            }
+            else if (_actualActiveIf != 0 && _actualActiveIf != _left.IfIndex && _actualActiveIf != _right.IfIndex &&
+                     (_other == null || _actualActiveIf != _other.IfIndex))
+            {
+                try
+                {
+                    NetworkInterface[] initNics = NetworkInterface.GetAllNetworkInterfaces();
+                    AdapterInfo matchedInit = null;
+                    foreach (AdapterInfo a in _adapters)
+                    {
+                        if (a.IfIndex == _actualActiveIf &&
+                            !string.Equals(a.Name, _left.Name, StringComparison.OrdinalIgnoreCase) &&
+                            !string.Equals(a.Name, _right.Name, StringComparison.OrdinalIgnoreCase))
+                        {
+                            matchedInit = a;
+                            break;
+                        }
+                    }
+                    if (matchedInit != null)
+                    {
+                        _other = matchedInit;
+                        _cfg.OtherAlias = matchedInit.Name;
+                    }
+                    else
+                    {
+                        _externalActiveAlias = NetworkEngine.ResolveInterfaceAlias(_actualActiveIf, initNics);
+                    }
+                }
+                catch { }
             }
 
             LoadIconAndTray();
@@ -2155,19 +2291,24 @@ namespace Netorious
                         AdapterInfo pri = (_mode == SwitchMode.Left) ? _left : (_mode == SwitchMode.Right ? _right : _other);
                         if (pri != null)
                         {
-                            MetricSnapshot pm = NetworkEngine.ReadInterfaceMetric(pri.IfIndex);
-                            bool otherHasV6 = false;
-                            foreach (AdapterInfo a in _adapters)
+                            uint dummyIdx;
+                            string dummyReason;
+                            if (NetworkEngine.CheckAdapterFastConnected(pri.Name, null, out dummyIdx, out dummyReason))
                             {
-                                if (a.IfIndex != 0 && a.IfIndex != pri.IfIndex && NetworkEngine.HasDefaultIpv6Route(a.IfIndex))
+                                MetricSnapshot pm = NetworkEngine.ReadInterfaceMetric(pri.IfIndex);
+                                bool otherHasV6 = false;
+                                foreach (AdapterInfo a in _adapters)
                                 {
-                                    otherHasV6 = true;
-                                    break;
+                                    if (a.IfIndex != 0 && a.IfIndex != pri.IfIndex && NetworkEngine.HasDefaultIpv6Route(a.IfIndex))
+                                    {
+                                        otherHasV6 = true;
+                                        break;
+                                    }
                                 }
+                                needSync = !lm.Present || !rm.Present || !pm.Present || pm.Auto || pm.Metric != _cfg.HighMetric ||
+                                           NetworkEngine.ReadDefaultRouteMetric(pri.IfIndex) != 0 ||
+                                           (!NetworkEngine.HasDefaultIpv6Route(pri.IfIndex) && otherHasV6);
                             }
-                            needSync = !lm.Present || !rm.Present || !pm.Present || pm.Auto || pm.Metric != _cfg.HighMetric ||
-                                       NetworkEngine.ReadDefaultRouteMetric(pri.IfIndex) != 0 ||
-                                       (!NetworkEngine.HasDefaultIpv6Route(pri.IfIndex) && otherHasV6);
                         }
                     }
                     if (needSync)
@@ -2210,6 +2351,7 @@ namespace Netorious
             WaitHandle[] handles = new WaitHandle[] { _stopEvent, _probeWake };
             while (!_stopEvent.WaitOne(0))
             {
+                int probeEpoch = Interlocked.CompareExchange(ref _switchEpoch, 0, 0);
                 AdapterInfo l = _left;
                 AdapterInfo r = _right;
                 AdapterInfo o = _other;
@@ -2239,6 +2381,7 @@ namespace Netorious
 
                 AdapterStatus ls = NetworkEngine.ProbeAdapter(l.Name, allNics);
                 AdapterStatus rs = NetworkEngine.ProbeAdapter(r.Name, allNics);
+                AdapterStatus os = (o != null) ? NetworkEngine.ProbeAdapter(o.Name, allNics) : new AdapterStatus();
                 MetricSnapshot lm = NetworkEngine.ReadInterfaceMetric(l.IfIndex);
                 MetricSnapshot rm = NetworkEngine.ReadInterfaceMetric(r.IfIndex);
                 MetricSnapshot om = (o != null) ? NetworkEngine.ReadInterfaceMetric(o.IfIndex) : new MetricSnapshot();
@@ -2257,6 +2400,7 @@ namespace Netorious
                         {
                             matchedOther = candidate;
                             om = NetworkEngine.ReadInterfaceMetric(matchedOther.IfIndex);
+                            os = NetworkEngine.ProbeAdapter(matchedOther.Name, allNics);
                             break;
                         }
                     }
@@ -2285,13 +2429,14 @@ namespace Netorious
                             if (fresh != null && fresh.Count > 0) _adapters = fresh;
                             _leftStatus = ls;
                             _rightStatus = rs;
-                            if (matchedOther != null)
+                            bool epochCurrent = (probeEpoch == Interlocked.CompareExchange(ref _switchEpoch, 0, 0));
+                            if (epochCurrent && DateTime.UtcNow >= _optimisticUntil)
                             {
-                                _other = matchedOther;
-                                _cfg.OtherAlias = matchedOther.Name;
-                            }
-                            if (DateTime.UtcNow >= _optimisticUntil)
-                            {
+                                if (matchedOther != null)
+                                {
+                                    _other = matchedOther;
+                                    _cfg.OtherAlias = matchedOther.Name;
+                                }
                                 _actualActiveIf = bestV4;
                                 _actualV6If = bestV6;
                                 _externalActiveAlias = extAlias;
@@ -2326,7 +2471,7 @@ namespace Netorious
                                         uint desiredIdx = (_mode == SwitchMode.Left) ? l.IfIndex
                                             : (_mode == SwitchMode.Right ? r.IfIndex : (_other != null ? _other.IfIndex : 0));
                                         string priIp = (_mode == SwitchMode.Left) ? ls.IpAddress
-                                            : (_mode == SwitchMode.Right ? rs.IpAddress : "up");
+                                            : (_mode == SwitchMode.Right ? rs.IpAddress : os.IpAddress);
                                         _routeConflict = !string.IsNullOrEmpty(priIp) &&
                                                          ((bestV4 != 0 && desiredIdx != 0 && bestV4 != desiredIdx) || (!priHasV6 && otherHasV6));
                                     }
@@ -2358,6 +2503,9 @@ namespace Netorious
                     allPhysical = new List<AdapterInfo>(_adapters);
                 }
 
+                NetworkInterface[] allNics = null;
+                try { allNics = NetworkInterface.GetAllNetworkInterfaces(); } catch { }
+
                 if (targetMode == SwitchMode.Auto)
                 {
                     bool anyOk = false;
@@ -2383,6 +2531,27 @@ namespace Netorious
                     if (primary == null || primary.IfIndex == 0)
                         throw new InvalidOperationException("Selected adapter interface index is unavailable (adapter may be disabled).");
 
+                    uint resolvedPriIdx;
+                    string connReason;
+                    if (!NetworkEngine.CheckAdapterFastConnected(primary.Name, allNics, out resolvedPriIdx, out connReason))
+                    {
+                        if (!quietErrors && !IsDisposed && IsHandleCreated)
+                        {
+                            string notice = primary.ShortLabel + " " + connReason;
+                            BeginInvoke(new Action(delegate
+                            {
+                                _optimisticUntil = DateTime.MinValue;
+                                _transientStatus = notice;
+                                _transientColor = _theme.AmberDot;
+                                _transientUntil = DateTime.UtcNow.AddSeconds(3.5);
+                                Invalidate();
+                            }));
+                        }
+                        _probeWake.Set();
+                        return;
+                    }
+                    if (resolvedPriIdx != 0) primary.IfIndex = resolvedPriIdx;
+
                     NetworkEngine.ApplyMetric(primary.IfIndex, hi);
                     NetworkEngine.NormalizeDefaultRouteMetrics(primary.IfIndex, true);
 
@@ -2393,13 +2562,36 @@ namespace Netorious
                         effectiveLo = hi + remainingPrimaryRouteMetric + 100;
                     }
 
+                    // Stagger fallback metrics across secondary adapters so Windows never hits an arbitrary equal-metric tie
+                    List<AdapterInfo> orderedSec = new List<AdapterInfo>();
+                    HashSet<uint> seenIdx = new HashSet<uint> { primary.IfIndex };
+                    if (left != null && left.IfIndex != 0 && seenIdx.Add(left.IfIndex)) orderedSec.Add(left);
+                    if (right != null && right.IfIndex != 0 && seenIdx.Add(right.IfIndex)) orderedSec.Add(right);
                     foreach (AdapterInfo ad in allPhysical)
                     {
-                        if (ad.IfIndex == 0 || ad.IfIndex == primary.IfIndex) continue;
+                        if (ad.IfIndex != 0 && ad.IsUp && seenIdx.Add(ad.IfIndex)) orderedSec.Add(ad);
+                    }
+                    foreach (AdapterInfo ad in allPhysical)
+                    {
+                        if (ad.IfIndex != 0 && !ad.IsUp && seenIdx.Add(ad.IfIndex)) orderedSec.Add(ad);
+                    }
+
+                    // When switching to Other, put connected main adapter ahead of disconnected main adapter for fallback
+                    if (targetMode == SwitchMode.Other && orderedSec.Count >= 2 && !orderedSec[0].IsUp && orderedSec[1].IsUp)
+                    {
+                        AdapterInfo tmp = orderedSec[0];
+                        orderedSec[0] = orderedSec[1];
+                        orderedSec[1] = tmp;
+                    }
+
+                    int secOffset = 0;
+                    foreach (AdapterInfo ad in orderedSec)
+                    {
                         try
                         {
-                            NetworkEngine.ApplyMetric(ad.IfIndex, effectiveLo);
+                            NetworkEngine.ApplyMetric(ad.IfIndex, effectiveLo + secOffset);
                             NetworkEngine.NormalizeDefaultRouteMetrics(ad.IfIndex, false);
+                            secOffset += 10;
                         }
                         catch { }
                     }
@@ -2407,20 +2599,50 @@ namespace Netorious
                 }
                 NetworkEngine.FlushCaches();
 
+                try { allNics = NetworkInterface.GetAllNetworkInterfaces(); } catch { }
                 MetricSnapshot lm = NetworkEngine.ReadInterfaceMetric(left.IfIndex);
                 MetricSnapshot rm = NetworkEngine.ReadInterfaceMetric(right.IfIndex);
                 MetricSnapshot om = (other != null) ? NetworkEngine.ReadInterfaceMetric(other.IfIndex) : new MetricSnapshot();
                 uint bestV4 = 0, bestV6 = 0;
                 NetworkEngine.GetBestInterfaces(out bestV4, out bestV6);
 
+                AdapterInfo matchedOther = other;
+                if (bestV4 != 0 && bestV4 != left.IfIndex && bestV4 != right.IfIndex)
+                {
+                    foreach (AdapterInfo candidate in allPhysical)
+                    {
+                        if (candidate.IfIndex == bestV4 &&
+                            !string.Equals(candidate.Name, left.Name, StringComparison.OrdinalIgnoreCase) &&
+                            !string.Equals(candidate.Name, right.Name, StringComparison.OrdinalIgnoreCase))
+                        {
+                            matchedOther = candidate;
+                            om = NetworkEngine.ReadInterfaceMetric(matchedOther.IfIndex);
+                            break;
+                        }
+                    }
+                }
+                string extAlias = string.Empty;
+                if (bestV4 != 0 && bestV4 != left.IfIndex && bestV4 != right.IfIndex &&
+                    (matchedOther == null || bestV4 != matchedOther.IfIndex))
+                {
+                    extAlias = NetworkEngine.ResolveInterfaceAlias(bestV4, allNics);
+                }
+
                 if (!IsDisposed && IsHandleCreated)
                 {
                     BeginInvoke(new Action(delegate
                     {
                         if (!ReferenceEquals(left, _left) || !ReferenceEquals(right, _right)) return;
+                        Interlocked.Increment(ref _switchEpoch);
                         _optimisticUntil = DateTime.MinValue;
+                        if (matchedOther != null)
+                        {
+                            _other = matchedOther;
+                            _cfg.OtherAlias = matchedOther.Name;
+                        }
                         _actualActiveIf = bestV4;
                         _actualV6If = bestV6;
+                        _externalActiveAlias = extAlias;
                         _metricsValid = lm.Present && rm.Present;
                         if (_metricsValid)
                         {
@@ -2435,7 +2657,7 @@ namespace Netorious
                         else
                         {
                             uint desiredIdx = (targetMode == SwitchMode.Left) ? left.IfIndex
-                                : (targetMode == SwitchMode.Right ? right.IfIndex : (other != null ? other.IfIndex : 0));
+                                : (targetMode == SwitchMode.Right ? right.IfIndex : (matchedOther != null ? matchedOther.IfIndex : 0));
                             string priIp = (targetMode == SwitchMode.Left) ? _leftStatus.IpAddress
                                 : (targetMode == SwitchMode.Right ? _rightStatus.IpAddress : "up");
                             _routeConflict = !string.IsNullOrEmpty(priIp) &&
@@ -2443,6 +2665,7 @@ namespace Netorious
                         }
                         UpdateTrayChecks();
                         Invalidate();
+                        _probeWake.Set();
                     }));
                 }
             }
@@ -2461,6 +2684,36 @@ namespace Netorious
             }
         }
 
+        private bool WarnIfTargetDisconnected(AdapterInfo target)
+        {
+            if (target == null) return false;
+            uint resolvedIdx;
+            string reason;
+            if (NetworkEngine.CheckAdapterFastConnected(target.Name, null, out resolvedIdx, out reason))
+            {
+                if (resolvedIdx != 0) target.IfIndex = resolvedIdx;
+                return true;
+            }
+
+            string currentActive = (_actualActiveIf == _left.IfIndex) ? _left.ShortLabel
+                                 : ((_actualActiveIf == _right.IfIndex) ? _right.ShortLabel
+                                 : ((_other != null && _actualActiveIf == _other.IfIndex) ? _other.ShortLabel : _externalActiveAlias));
+            string msg = string.IsNullOrEmpty(currentActive)
+                ? (target.ShortLabel + " " + reason)
+                : (target.ShortLabel + " " + reason + " — staying on " + currentActive);
+
+            _transientStatus = msg;
+            _transientColor = _theme.AmberDot;
+            _transientUntil = DateTime.UtcNow.AddSeconds(3.5);
+            Invalidate();
+            if (!Visible)
+            {
+                try { _tray.ShowBalloonTip(2500, "Netorious", msg, ToolTipIcon.Warning); } catch { }
+            }
+            _probeWake.Set();
+            return false;
+        }
+
         private void SwitchPriority(SwitchMode target)
         {
             if (target == SwitchMode.Other)
@@ -2468,6 +2721,10 @@ namespace Netorious
                 if (_other != null) SwitchPriorityOther(_other);
                 return;
             }
+            if (target == SwitchMode.Left && !WarnIfTargetDisconnected(_left)) return;
+            if (target == SwitchMode.Right && !WarnIfTargetDisconnected(_right)) return;
+
+            Interlocked.Increment(ref _switchEpoch);
             _mode = target;
             if (target != SwitchMode.Auto) _lastSide = target;
             _optimisticUntil = DateTime.UtcNow.AddSeconds(4);
@@ -2479,7 +2736,7 @@ namespace Netorious
             {
                 _liveLeftMetric = _cfg.HighMetric;
                 _liveRightMetric = _cfg.LowMetric;
-                _liveOtherMetric = _cfg.LowMetric;
+                _liveOtherMetric = _cfg.LowMetric + 10;
                 _actualActiveIf = _left.IfIndex;
                 _cfg.ActiveSide = "Left";
             }
@@ -2487,7 +2744,7 @@ namespace Netorious
             {
                 _liveLeftMetric = _cfg.LowMetric;
                 _liveRightMetric = _cfg.HighMetric;
-                _liveOtherMetric = _cfg.LowMetric;
+                _liveOtherMetric = _cfg.LowMetric + 10;
                 _actualActiveIf = _right.IfIndex;
                 _cfg.ActiveSide = "Right";
             }
@@ -2512,6 +2769,9 @@ namespace Netorious
         private void SwitchPriorityOther(AdapterInfo targetOther)
         {
             if (targetOther == null) return;
+            if (!WarnIfTargetDisconnected(targetOther)) return;
+
+            Interlocked.Increment(ref _switchEpoch);
             _other = targetOther;
             _cfg.OtherAlias = targetOther.Name;
             _cfg.ActiveSide = "Other";
@@ -2521,7 +2781,7 @@ namespace Netorious
             _routeConflict = false;
             _externalActiveAlias = string.Empty;
             _liveLeftMetric = _cfg.LowMetric;
-            _liveRightMetric = _cfg.LowMetric;
+            _liveRightMetric = _cfg.LowMetric + 10;
             _liveOtherMetric = _cfg.HighMetric;
             _actualActiveIf = targetOther.IfIndex;
 
@@ -2568,6 +2828,7 @@ namespace Netorious
         private void FlushDnsNow()
         {
             _transientStatus = "Flushing DNS...";
+            _transientColor = _theme.Accent;
             _transientUntil = DateTime.UtcNow.AddSeconds(2.5);
             Invalidate();
             EnqueueWork(delegate
@@ -2580,6 +2841,7 @@ namespace Netorious
                         BeginInvoke(new Action(delegate
                         {
                             _transientStatus = "DNS cache cleared";
+                            _transientColor = _theme.Accent;
                             _transientUntil = DateTime.UtcNow.AddSeconds(2.5);
                             Invalidate();
                         }));
@@ -3012,7 +3274,7 @@ namespace Netorious
             if (!string.IsNullOrEmpty(_transientStatus) && DateTime.UtcNow < _transientUntil)
             {
                 statusText = _transientStatus;
-                statusColor = _theme.Accent;
+                statusColor = _transientColor.IsEmpty ? _theme.Accent : _transientColor;
             }
             else if (!_metricsValid && _actualActiveIf == 0)
             {

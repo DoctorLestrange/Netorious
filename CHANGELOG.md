@@ -5,6 +5,14 @@ All notable changes to **Netorious** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-08
+
+### Fixed
+- **Disconnected-adapter switch & multi-adapter metric tie fix**:
+  - Added `NetworkEngine.CheckAdapterFastConnected` / `HasAnyDefaultRoute` validation before applying priority: selecting a disconnected, disabled, or no-gateway adapter (such as an unconnected Wi-Fi interface) no longer demotes active connected adapters down to `9999` or overwrites `ActiveSide` in `config.ini`; instead, Netorious keeps the current working connection intact and shows a status/tray notice (`"<Adapter> is not connected — staying on <Active>"`).
+  - Staggered secondary interface metrics (`effectiveLo`, `effectiveLo + 10`, ...) across 3+ physical adapters so secondary connected interfaces (e.g., Ethernet vs. USB RNDIS) never share identical `9999` metrics and cause Windows `GetBestInterfaceEx` to flip unpredictably between them.
+  - Added monotonic `_switchEpoch` synchronization between `ProbeLoop`, `SwitchPriority`, and `ApplyModeInternal` (plus immediate `_other` probing and `_externalActiveAlias` refresh) so slow background probes can never overwrite newly switched UI state with stale active-adapter data.
+
 ## [0.2.0] - 2026-12-08
 
 ### Added
