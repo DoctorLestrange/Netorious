@@ -59,9 +59,9 @@ $cscArgs = @(
     '/optimize+',
     '/platform:anycpu',
     '/target:winexe',
-    "/out:`"$exe`"",
-    "/win32icon:`"$ico`"",
-    "/win32manifest:`"$manifest`"",
+    "/out:$exe",
+    "/win32icon:$ico",
+    "/win32manifest:$manifest",
     '/reference:System.dll',
     '/reference:System.Core.dll',
     '/reference:System.Drawing.dll',
@@ -69,7 +69,7 @@ $cscArgs = @(
     '/reference:System.Web.Extensions.dll',
     '/reference:System.Windows.Forms.dll',
     '/reference:Microsoft.CSharp.dll',
-    "`"$src`""
+    $src
 )
 
 $outText = & $csc @cscArgs 2>&1

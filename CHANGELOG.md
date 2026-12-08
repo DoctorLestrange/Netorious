@@ -7,13 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.1.3] - 2026-12-08
 
+### Added
+- **Main-screen "Other" adapter switcher**: Added a compact **Other ▾** combo-box switcher next to **Auto** on the main widget so systems with 3+ physical connections (e.g., Ethernet, Wi-Fi, and USB Tethering) can switch directly to any additional adapter without editing Left/Right slots in **Settings** (`Show 'Other' adapter switcher on main screen` option added to **Settings** so users can hide it and keep the classic 2-card strip).
+- **Tray single-click & all-adapters menu**: Clicking the system tray icon now opens/restores the main window directly on single left-click, and the tray right-click menu dynamically lists all detected physical adapters with live active checkmarks for one-click switching.
+- **Always-accurate active connection display**: Continuously queries Windows' live routing choice (`GetBestInterfaceEx` IPv4/IPv6 + active link state) so the highlighted card/button and status line always reflect which adapter is actually carrying system traffic (rather than assuming the last clicked button won).
+
 ### Fixed
 - **USB Tethering (RNDIS) / Ethernet switching fix**:
   - Updated `ApplyMetric` and `RestoreAutoMetric` to write both `ActiveStore` and `PersistentStore` in `MSFT_NetIPInterface`, preventing stale `9999` metrics in `PersistentStore` / Registry from sticking or leaking back into default routes.
   - Added `NormalizeDefaultRouteMetrics` on `0.0.0.0/0` and `::/0` (`MSFT_NetRoute`) so leftover non-zero `RouteMetric` values (e.g. `9999`, giving `TOTAL = 10024`) on the prioritized adapter are cleared to `0` (`TOTAL = 25`), and secondary metrics automatically stay above `Primary.InterfaceMetric + Primary.RouteMetric`.
-  - Automatically unbinds `ms_tcpip6` temporarily on the secondary adapter (e.g., Android RNDIS) when the prioritized adapter has no IPv6 `::/0` default route—and restores `ms_tcpip6` + `PrefixPolicy` defaults when switching back to the RNDIS adapter, **Auto**, or exiting—so dual-stack Happy Eyeballs browsers (`Chrome`, `Edge`, `Firefox`, `curl`) route completely over Ethernet instead of leaking over mobile IPv6.
-  - Added live kernel route verification (`iphlpapi.dll` `GetBestInterface`) so Netorious reports an explicit route-override warning instead of falsely displaying `Priority` if Windows still selects the secondary interface.
+  - Automatically unbinds `ms_tcpip6` temporarily on secondary adapters (e.g., Android RNDIS) when the prioritized adapter has no IPv6 `::/0` default route—and restores `ms_tcpip6` + `PrefixPolicy` defaults when switching back to the RNDIS adapter, **Auto**, or exiting—so dual-stack Happy Eyeballs browsers (`Chrome`, `Edge`, `Firefox`, `curl`) route completely over Ethernet instead of leaking over mobile IPv6.
+  - Added live kernel route verification (`iphlpapi.dll` `GetBestInterfaceEx`) so Netorious reports an explicit route-override warning instead of falsely displaying `Priority` if Windows still selects another interface.
   - Automatically restores `Auto` metrics on replaced adapters when changing Left/Right slots in **Settings**.
+- Fixed `Build.ps1` argument quoting so compiling via PowerShell 7 (`pwsh`) as well as Windows PowerShell 5.1 succeeds without `CS2021`.
 
 ## [0.1.2] - 2026-12-06
 

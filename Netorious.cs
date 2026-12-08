@@ -37,6 +37,7 @@ namespace Netorious
     {
         Left,
         Right,
+        Other,
         Auto
     }
 
@@ -86,10 +87,12 @@ namespace Netorious
     {
         public string LeftAlias = string.Empty;
         public string RightAlias = string.Empty;
+        public string OtherAlias = string.Empty;
         public int HighMetric = 25;
         public int LowMetric = 9999;
-        public string ActiveSide = "Left"; // Left | Right | Auto
+        public string ActiveSide = "Left"; // Left | Right | Other | Auto
         public bool Autostart = false;
+        public bool ShowOther = true;
         public string SuppressedIpv6 = string.Empty;
     }
 
@@ -162,6 +165,27 @@ namespace Netorious
         [StructLayout(LayoutKind.Sequential)]
         public struct RECT { public int Left, Top, Right, Bottom; }
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SOCKADDR_IN
+        {
+            public ushort sin_family;
+            public ushort sin_port;
+            public uint sin_addr;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)]
+            public byte[] sin_zero;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SOCKADDR_IN6
+        {
+            public ushort sin6_family;
+            public ushort sin6_port;
+            public uint sin6_flowinfo;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)]
+            public byte[] sin6_addr;
+            public uint sin6_scope_id;
+        }
+
         public const uint DT_LEFT         = 0x0000;
         public const uint DT_CENTER       = 0x0001;
         public const uint DT_RIGHT        = 0x0002;
@@ -177,6 +201,8 @@ namespace Netorious
         [DllImport("iphlpapi.dll")] public static extern uint SetIpInterfaceEntry(ref MIB_IPINTERFACE_ROW row);
         [DllImport("iphlpapi.dll")] public static extern uint FlushIpPathTable(ushort family);
         [DllImport("iphlpapi.dll")] public static extern uint GetBestInterface(uint dwDestAddr, out uint pdwBestIfIndex);
+        [DllImport("iphlpapi.dll")] public static extern uint GetBestInterfaceEx(ref SOCKADDR_IN pDestAddr, out uint pdwBestIfIndex);
+        [DllImport("iphlpapi.dll")] public static extern uint GetBestInterfaceEx(ref SOCKADDR_IN6 pDestAddr, out uint pdwBestIfIndex);
         [DllImport("dnsapi.dll")]   public static extern bool DnsFlushResolverCache();
         [DllImport("dwmapi.dll")]   public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
         [DllImport("user32.dll")]   static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lp);
@@ -270,6 +296,7 @@ namespace Netorious
                         {
                             case "LeftAlias":  cfg.LeftAlias = val; break;
                             case "RightAlias": cfg.RightAlias = val; break;
+                            case "OtherAlias": cfg.OtherAlias = val; break;
                             case "HighMetric":
                                 int hi;
                                 if (int.TryParse(val, out hi) && hi >= 1) cfg.HighMetric = hi;
@@ -282,6 +309,10 @@ namespace Netorious
                             case "Autostart":
                                 bool autoVal;
                                 if (bool.TryParse(val, out autoVal)) cfg.Autostart = autoVal;
+                                break;
+                            case "ShowOther":
+                                bool showOtherVal;
+                                if (bool.TryParse(val, out showOtherVal)) cfg.ShowOther = showOtherVal;
                                 break;
                             case "SuppressedIpv6":
                                 cfg.SuppressedIpv6 = val;
@@ -334,7 +365,7 @@ namespace Netorious
 
             if (cfg.HighMetric < 1) cfg.HighMetric = 25;
             if (cfg.LowMetric <= cfg.HighMetric) cfg.LowMetric = Math.Max(cfg.HighMetric + 1, 9999);
-            if (cfg.ActiveSide != "Left" && cfg.ActiveSide != "Right" && cfg.ActiveSide != "Auto")
+            if (cfg.ActiveSide != "Left" && cfg.ActiveSide != "Right" && cfg.ActiveSide != "Other" && cfg.ActiveSide != "Auto")
             {
                 cfg.ActiveSide = "Left";
             }
@@ -348,10 +379,12 @@ namespace Netorious
             {
                 LeftAlias = cfg.LeftAlias,
                 RightAlias = cfg.RightAlias,
+                OtherAlias = cfg.OtherAlias,
                 HighMetric = cfg.HighMetric,
                 LowMetric = cfg.LowMetric,
                 ActiveSide = cfg.ActiveSide,
                 Autostart = cfg.Autostart,
+                ShowOther = cfg.ShowOther,
                 SuppressedIpv6 = NetworkEngine.GetSuppressedIpv6Csv()
             };
         }
@@ -366,10 +399,12 @@ namespace Netorious
                     StringBuilder sb = new StringBuilder();
                     sb.AppendLine("LeftAlias=" + (cfg.LeftAlias ?? string.Empty));
                     sb.AppendLine("RightAlias=" + (cfg.RightAlias ?? string.Empty));
+                    sb.AppendLine("OtherAlias=" + (cfg.OtherAlias ?? string.Empty));
                     sb.AppendLine("HighMetric=" + cfg.HighMetric);
                     sb.AppendLine("LowMetric=" + cfg.LowMetric);
                     sb.AppendLine("ActiveSide=" + cfg.ActiveSide);
                     sb.AppendLine("Autostart=" + cfg.Autostart);
+                    sb.AppendLine("ShowOther=" + cfg.ShowOther);
                     sb.AppendLine("SuppressedIpv6=" + (NetworkEngine.GetSuppressedIpv6Csv() ?? string.Empty));
 
                     string tmp = IniPath + ".tmp." + Thread.CurrentThread.ManagedThreadId;
@@ -1053,7 +1088,7 @@ namespace Netorious
             catch { }
         }
 
-        public static void SyncIpv6FallbackPreference(AdapterInfo primary, AdapterInfo secondary, bool isAutoMode)
+        public static void SyncIpv6FallbackPreference(AdapterInfo primary, List<AdapterInfo> allAdapters, bool isAutoMode)
         {
             if (isAutoMode || primary == null || primary.IfIndex == 0)
             {
@@ -1072,16 +1107,23 @@ namespace Netorious
                 SetIpv6BindingEnabled(primary.Name, true);
             }
 
-            RestoreSuppressedIpv6Bindings(secondary != null ? secondary.Name : null);
-
             bool priHasV6 = HasDefaultIpv6Route(primary.IfIndex);
-            if (!priHasV6 && !wasPrimarySuppressed && secondary != null && secondary.IfIndex != 0)
+            if (priHasV6 || wasPrimarySuppressed)
             {
-                if (IsIpv6BindingEnabled(secondary.Name) && HasDefaultIpv6Route(secondary.IfIndex))
+                RestoreSuppressedIpv6Bindings(null);
+            }
+            else if (allAdapters != null)
+            {
+                foreach (AdapterInfo other in allAdapters)
                 {
-                    if (SetIpv6BindingEnabled(secondary.Name, false))
+                    if (other == null || string.Equals(other.Name, primary.Name, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (other.IfIndex == 0) continue;
+                    if (IsIpv6BindingEnabled(other.Name) && HasDefaultIpv6Route(other.IfIndex))
                     {
-                        lock (_suppressedLock) { _suppressedIpv6Aliases.Add(secondary.Name); }
+                        if (SetIpv6BindingEnabled(other.Name, false))
+                        {
+                            lock (_suppressedLock) { _suppressedIpv6Aliases.Add(other.Name); }
+                        }
                     }
                 }
             }
@@ -1115,11 +1157,52 @@ namespace Netorious
         {
             try
             {
+                NativeMethods.SOCKADDR_IN sa = new NativeMethods.SOCKADDR_IN
+                {
+                    sin_family = 2,
+                    sin_addr = 0x08080808u,
+                    sin_zero = new byte[8]
+                };
                 uint bestIdx = 0;
-                if (NativeMethods.GetBestInterface(0x08080808u, out bestIdx) == 0) return bestIdx;
+                if (NativeMethods.GetBestInterfaceEx(ref sa, out bestIdx) == 0) return bestIdx;
             }
             catch { }
             return 0;
+        }
+
+        public static void GetBestInterfaces(out uint bestV4If, out uint bestV6If)
+        {
+            bestV4If = GetBestInterfaceForPublic();
+            bestV6If = 0;
+            try
+            {
+                NativeMethods.SOCKADDR_IN6 sa6 = new NativeMethods.SOCKADDR_IN6
+                {
+                    sin6_family = 23,
+                    sin6_addr = IPAddress.Parse("2606:4700:4700::1111").GetAddressBytes()
+                };
+                uint idx6 = 0;
+                if (NativeMethods.GetBestInterfaceEx(ref sa6, out idx6) == 0) bestV6If = idx6;
+            }
+            catch { }
+        }
+
+        public static string ResolveInterfaceAlias(uint ifIndex, NetworkInterface[] allNics)
+        {
+            if (ifIndex == 0 || allNics == null) return string.Empty;
+            foreach (NetworkInterface nic in allNics)
+            {
+                try
+                {
+                    IPInterfaceProperties props = nic.GetIPProperties();
+                    if (nic.Supports(NetworkInterfaceComponent.IPv4) && (uint)props.GetIPv4Properties().Index == ifIndex)
+                        return nic.Name;
+                    if (nic.Supports(NetworkInterfaceComponent.IPv6) && (uint)props.GetIPv6Properties().Index == ifIndex)
+                        return nic.Name;
+                }
+                catch { }
+            }
+            return string.Empty;
         }
 
         public static void FlushCaches()
@@ -1360,6 +1443,7 @@ namespace Netorious
         private readonly TextBox _tbHigh;
         private readonly TextBox _tbLow;
         private readonly CheckBox _chkAuto;
+        private readonly CheckBox _chkShowOther;
         private readonly List<AdapterInfo> _adapters;
         private readonly float _scale;
 
@@ -1368,6 +1452,7 @@ namespace Netorious
         public int HighMetric { get; private set; }
         public int LowMetric { get; private set; }
         public bool Autostart { get; private set; }
+        public bool ShowOther { get; private set; }
         public bool ExitRequested { get; private set; }
 
         public SettingsDialog(List<AdapterInfo> adapters, AppConfig cfg, ThemePalette theme)
@@ -1432,6 +1517,17 @@ namespace Netorious
                 ForeColor = theme.TextPrimary,
                 BackColor = theme.WindowBg
             };
+            y += Px(28);
+
+            _chkShowOther = new CheckBox
+            {
+                Text = "Show 'Other' adapter switcher on main screen",
+                Location = new Point(Px(18), y),
+                Size = new Size(Px(322), Px(24)),
+                Checked = cfg.ShowOther,
+                ForeColor = theme.TextPrimary,
+                BackColor = theme.WindowBg
+            };
             y += Px(34);
 
             Button btnExit = new Button
@@ -1462,9 +1558,10 @@ namespace Netorious
             {
                 lblLeft, _cbLeft, lblRight, _cbRight,
                 lblHi, _tbHigh, lblHint, lblLo, _tbLow,
-                _chkAuto, btnExit, btnCancel, btnSave
+                _chkAuto, _chkShowOther, btnExit, btnCancel, btnSave
             });
             ClientSize = new Size(Px(358), btnSave.Bottom + Px(16));
+            ShowOther = cfg.ShowOther;
             AcceptButton = btnSave;
             CancelButton = btnCancel;
         }
@@ -1507,6 +1604,7 @@ namespace Netorious
             HighMetric = hi;
             LowMetric = lo;
             Autostart = _chkAuto.Checked;
+            ShowOther = _chkShowOther.Checked;
             DialogResult = DialogResult.OK;
             Close();
         }
@@ -1588,6 +1686,7 @@ namespace Netorious
             LeftProps,
             RightProps,
             AutoBtn,
+            OtherBox,
             SwapBtn,
             DnsBtn,
             SettingsBtn,
@@ -1598,12 +1697,17 @@ namespace Netorious
         private List<AdapterInfo> _adapters;
         private AdapterInfo _left;
         private AdapterInfo _right;
+        private AdapterInfo _other;
         private AdapterStatus _leftStatus = new AdapterStatus { Health = NetHealth.Checking };
         private AdapterStatus _rightStatus = new AdapterStatus { Health = NetHealth.Checking };
         private SwitchMode _mode = SwitchMode.Left;
         private SwitchMode _lastSide = SwitchMode.Left;
         private int _liveLeftMetric;
         private int _liveRightMetric;
+        private int _liveOtherMetric;
+        private uint _actualActiveIf;
+        private uint _actualV6If;
+        private string _externalActiveAlias = string.Empty;
         private bool _metricsValid = true;
         private bool _routeConflict = false;
         private string _transientStatus = string.Empty;
@@ -1622,13 +1726,14 @@ namespace Netorious
 
         private RectangleF _rSettings, _rMin;
         private RectangleF _rLeftCard, _rRightCard, _rLeftProps, _rRightProps;
-        private RectangleF _rAutoBtn, _rSwapBtn, _rDnsBtn;
+        private RectangleF _rAutoBtn, _rOtherBox, _rSwapBtn, _rDnsBtn;
 
         private readonly ToolTip _toolTip = new ToolTip { InitialDelay = 350, ReshowDelay = 100 };
         private HitTarget _lastTipTarget = HitTarget.None;
 
         private readonly NotifyIcon _tray = new NotifyIcon();
         private readonly ContextMenu _trayMenu = new ContextMenu();
+        private readonly ContextMenu _otherMenu = new ContextMenu();
         private MenuItem _miLeft, _miRight, _miAuto, _miDns, _miShow, _miExit;
         private Icon _appIcon;
         private Icon _trayIcon;
@@ -1683,7 +1788,7 @@ namespace Netorious
                 _dpiY = g.DpiY > 0 ? g.DpiY : 96f;
             }
             InitGdiFonts();
-            ClientSize = new Size(Px(440), Px(214));
+            ClientSize = new Size(Px(460), Px(214));
             ComputeLayoutRects();
             AnchorBottomRight();
             ApplyDwmChrome();
@@ -1695,9 +1800,22 @@ namespace Netorious
             _liveRightMetric = rm.Present ? rm.Metric : _cfg.LowMetric;
             _metricsValid = lm.Present && rm.Present;
 
+            _other = FindOtherAdapter(_adapters, _cfg.OtherAlias, _left, _right);
+            if (_other == null) _other = FirstUnusedAdapter(_adapters, _left, _right);
+            if (_other != null)
+            {
+                MetricSnapshot om = NetworkEngine.ReadInterfaceMetric(_other.IfIndex);
+                _liveOtherMetric = om.Present ? om.Metric : _cfg.LowMetric;
+            }
+
             if (string.Equals(_cfg.ActiveSide, "Auto", StringComparison.OrdinalIgnoreCase))
             {
                 _mode = SwitchMode.Auto;
+                _lastSide = SwitchMode.Left;
+            }
+            else if (string.Equals(_cfg.ActiveSide, "Other", StringComparison.OrdinalIgnoreCase) && _other != null)
+            {
+                _mode = SwitchMode.Other;
                 _lastSide = SwitchMode.Left;
             }
             else if (string.Equals(_cfg.ActiveSide, "Right", StringComparison.OrdinalIgnoreCase))
@@ -1709,6 +1827,16 @@ namespace Netorious
             {
                 _mode = SwitchMode.Left;
                 _lastSide = SwitchMode.Left;
+            }
+
+            uint initV4 = 0, initV6 = 0;
+            NetworkEngine.GetBestInterfaces(out initV4, out initV6);
+            _actualActiveIf = initV4;
+            _actualV6If = initV6;
+            if (_actualActiveIf == 0 && _mode != SwitchMode.Auto)
+            {
+                _actualActiveIf = (_mode == SwitchMode.Left) ? _left.IfIndex
+                    : (_mode == SwitchMode.Right ? _right.IfIndex : (_other != null ? _other.IfIndex : 0));
             }
 
             LoadIconAndTray();
@@ -1831,16 +1959,35 @@ namespace Netorious
 
             float btnTop = cardTop + cardH + S(12);
             float btnH = S(30);
-            float btnGap = S(8);
-            float autoW = S(84);
-            float swapW = S(88);
-            float dnsW = S(96);
-            float totalBtnW = autoW + swapW + dnsW + btnGap * 2;
-            float startX = (w - totalBtnW) / 2f;
+            if (_cfg.ShowOther)
+            {
+                float btnGap = S(6);
+                float autoW = S(58);
+                float otherW = S(168);
+                float swapW = S(80);
+                float dnsW = S(88);
+                float totalBtnW = autoW + otherW + swapW + dnsW + btnGap * 3;
+                float startX = (w - totalBtnW) / 2f;
 
-            _rAutoBtn = new RectangleF(startX, btnTop, autoW, btnH);
-            _rSwapBtn = new RectangleF(_rAutoBtn.Right + btnGap, btnTop, swapW, btnH);
-            _rDnsBtn  = new RectangleF(_rSwapBtn.Right + btnGap, btnTop, dnsW, btnH);
+                _rAutoBtn  = new RectangleF(startX, btnTop, autoW, btnH);
+                _rOtherBox = new RectangleF(_rAutoBtn.Right + btnGap, btnTop, otherW, btnH);
+                _rSwapBtn  = new RectangleF(_rOtherBox.Right + btnGap, btnTop, swapW, btnH);
+                _rDnsBtn   = new RectangleF(_rSwapBtn.Right + btnGap, btnTop, dnsW, btnH);
+            }
+            else
+            {
+                float btnGap = S(8);
+                float autoW = S(84);
+                float swapW = S(88);
+                float dnsW = S(96);
+                float totalBtnW = autoW + swapW + dnsW + btnGap * 2;
+                float startX = (w - totalBtnW) / 2f;
+
+                _rAutoBtn  = new RectangleF(startX, btnTop, autoW, btnH);
+                _rOtherBox = RectangleF.Empty;
+                _rSwapBtn  = new RectangleF(_rAutoBtn.Right + btnGap, btnTop, swapW, btnH);
+                _rDnsBtn   = new RectangleF(_rSwapBtn.Right + btnGap, btnTop, dnsW, btnH);
+            }
         }
 
         private void LoadIconAndTray()
@@ -1896,21 +2043,73 @@ namespace Netorious
             _miShow.Click  += delegate { ShowWidget(); };
             _miExit.Click  += delegate { Close(); };
 
-            _trayMenu.MenuItems.AddRange(new MenuItem[]
-            {
-                _miLeft, _miRight, _miAuto,
-                new MenuItem("-"),
-                _miDns,
-                new MenuItem("-"),
-                _miShow, _miExit
-            });
+            _trayMenu.Popup += delegate { RebuildTrayMenu(); };
+            RebuildTrayMenu();
 
             _tray.Icon = _trayIcon;
             _tray.Text = "Netorious";
             _tray.ContextMenu = _trayMenu;
+            _tray.MouseClick += delegate(object sender, MouseEventArgs me)
+            {
+                if (me.Button == MouseButtons.Left) ShowWidget();
+            };
             _tray.DoubleClick += delegate { ShowWidget(); };
             _tray.Visible = true;
             UpdateTrayChecks();
+        }
+
+        private void RebuildTrayMenu()
+        {
+            List<AdapterInfo> list;
+            try
+            {
+                list = NetworkEngine.GetPhysicalAdapters();
+                if (list.Count > 0)
+                {
+                    DisambiguateLabels(list);
+                    _adapters = list;
+                }
+                else
+                {
+                    list = _adapters;
+                }
+            }
+            catch
+            {
+                list = _adapters;
+            }
+
+            _trayMenu.MenuItems.Clear();
+            foreach (AdapterInfo ad in list)
+            {
+                AdapterInfo captured = ad;
+                string suffix = captured.IsUp ? string.Empty : " (No link)";
+                MenuItem mi = new MenuItem(captured.ShortLabel + " [" + captured.Name + "]" + suffix);
+                bool isActual = (_actualActiveIf != 0 && _actualActiveIf == captured.IfIndex);
+                bool fallbackMode = (_actualActiveIf == 0 && (
+                    (_mode == SwitchMode.Left && string.Equals(captured.Name, _left.Name, StringComparison.OrdinalIgnoreCase)) ||
+                    (_mode == SwitchMode.Right && string.Equals(captured.Name, _right.Name, StringComparison.OrdinalIgnoreCase)) ||
+                    (_mode == SwitchMode.Other && _other != null && string.Equals(captured.Name, _other.Name, StringComparison.OrdinalIgnoreCase))));
+                mi.Checked = isActual || fallbackMode;
+                mi.Click += delegate
+                {
+                    if (string.Equals(captured.Name, _left.Name, StringComparison.OrdinalIgnoreCase))
+                        SwitchPriority(SwitchMode.Left);
+                    else if (string.Equals(captured.Name, _right.Name, StringComparison.OrdinalIgnoreCase))
+                        SwitchPriority(SwitchMode.Right);
+                    else
+                        SwitchPriorityOther(captured);
+                };
+                _trayMenu.MenuItems.Add(mi);
+            }
+
+            _miAuto.Checked = (_mode == SwitchMode.Auto);
+            _trayMenu.MenuItems.Add(_miAuto);
+            _trayMenu.MenuItems.Add(new MenuItem("-"));
+            _trayMenu.MenuItems.Add(_miDns);
+            _trayMenu.MenuItems.Add(new MenuItem("-"));
+            _trayMenu.MenuItems.Add(_miShow);
+            _trayMenu.MenuItems.Add(_miExit);
         }
 
         private void UpdateTrayChecks()
@@ -1918,8 +2117,8 @@ namespace Netorious
             if (_miLeft == null) return;
             _miLeft.Text = "Prioritize " + _left.ShortLabel;
             _miRight.Text = "Prioritize " + _right.ShortLabel;
-            _miLeft.Checked = (_mode == SwitchMode.Left);
-            _miRight.Checked = (_mode == SwitchMode.Right);
+            _miLeft.Checked = (_actualActiveIf == _left.IfIndex) || (_actualActiveIf == 0 && _mode == SwitchMode.Left);
+            _miRight.Checked = (_actualActiveIf == _right.IfIndex) || (_actualActiveIf == 0 && _mode == SwitchMode.Right);
             _miAuto.Checked = (_mode == SwitchMode.Auto);
         }
 
@@ -1953,17 +2152,27 @@ namespace Netorious
                     }
                     else
                     {
-                        AdapterInfo pri = _mode == SwitchMode.Left ? _left : _right;
-                        AdapterInfo sec = _mode == SwitchMode.Left ? _right : _left;
-                        int expL = _mode == SwitchMode.Left ? _cfg.HighMetric : _cfg.LowMetric;
-                        int expR = _mode == SwitchMode.Left ? _cfg.LowMetric : _cfg.HighMetric;
-                        needSync = !lm.Present || !rm.Present || lm.Auto || rm.Auto || lm.Metric != expL || rm.Metric != expR ||
-                                   NetworkEngine.ReadDefaultRouteMetric(pri.IfIndex) != 0 ||
-                                   (!NetworkEngine.HasDefaultIpv6Route(pri.IfIndex) && sec.IfIndex != 0 && NetworkEngine.HasDefaultIpv6Route(sec.IfIndex));
+                        AdapterInfo pri = (_mode == SwitchMode.Left) ? _left : (_mode == SwitchMode.Right ? _right : _other);
+                        if (pri != null)
+                        {
+                            MetricSnapshot pm = NetworkEngine.ReadInterfaceMetric(pri.IfIndex);
+                            bool otherHasV6 = false;
+                            foreach (AdapterInfo a in _adapters)
+                            {
+                                if (a.IfIndex != 0 && a.IfIndex != pri.IfIndex && NetworkEngine.HasDefaultIpv6Route(a.IfIndex))
+                                {
+                                    otherHasV6 = true;
+                                    break;
+                                }
+                            }
+                            needSync = !lm.Present || !rm.Present || !pm.Present || pm.Auto || pm.Metric != _cfg.HighMetric ||
+                                       NetworkEngine.ReadDefaultRouteMetric(pri.IfIndex) != 0 ||
+                                       (!NetworkEngine.HasDefaultIpv6Route(pri.IfIndex) && otherHasV6);
+                        }
                     }
                     if (needSync)
                     {
-                        ApplyModeInternal(_mode, _left, _right, _cfg.HighMetric, _cfg.LowMetric, true);
+                        ApplyModeInternal(_mode, _left, _right, _other, _cfg.HighMetric, _cfg.LowMetric, true);
                     }
                     AutostartManager.IsEnabled(true);
                 }
@@ -2003,8 +2212,17 @@ namespace Netorious
             {
                 AdapterInfo l = _left;
                 AdapterInfo r = _right;
+                AdapterInfo o = _other;
                 NetworkInterface[] allNics = null;
                 try { allNics = NetworkInterface.GetAllNetworkInterfaces(); } catch { }
+
+                List<AdapterInfo> fresh = null;
+                try
+                {
+                    fresh = NetworkEngine.GetPhysicalAdapters();
+                    if (fresh.Count > 0) DisambiguateLabels(fresh);
+                }
+                catch { }
 
                 if (allNics != null)
                 {
@@ -2012,15 +2230,50 @@ namespace Netorious
                     if (resolvedL != 0) l.IfIndex = resolvedL;
                     uint resolvedR = NetworkEngine.TryResolveIfIndex(r.Name, allNics);
                     if (resolvedR != 0) r.IfIndex = resolvedR;
+                    if (o != null)
+                    {
+                        uint resolvedO = NetworkEngine.TryResolveIfIndex(o.Name, allNics);
+                        if (resolvedO != 0) o.IfIndex = resolvedO;
+                    }
                 }
 
                 AdapterStatus ls = NetworkEngine.ProbeAdapter(l.Name, allNics);
                 AdapterStatus rs = NetworkEngine.ProbeAdapter(r.Name, allNics);
                 MetricSnapshot lm = NetworkEngine.ReadInterfaceMetric(l.IfIndex);
                 MetricSnapshot rm = NetworkEngine.ReadInterfaceMetric(r.IfIndex);
-                uint bestIf = NetworkEngine.GetBestInterfaceForPublic();
-                bool lHasV6 = NetworkEngine.HasDefaultIpv6Route(l.IfIndex);
-                bool rHasV6 = NetworkEngine.HasDefaultIpv6Route(r.IfIndex);
+                MetricSnapshot om = (o != null) ? NetworkEngine.ReadInterfaceMetric(o.IfIndex) : new MetricSnapshot();
+
+                uint bestV4 = 0, bestV6 = 0;
+                NetworkEngine.GetBestInterfaces(out bestV4, out bestV6);
+
+                AdapterInfo matchedOther = o;
+                if (bestV4 != 0 && bestV4 != l.IfIndex && bestV4 != r.IfIndex && fresh != null)
+                {
+                    foreach (AdapterInfo candidate in fresh)
+                    {
+                        if (candidate.IfIndex == bestV4 &&
+                            !string.Equals(candidate.Name, l.Name, StringComparison.OrdinalIgnoreCase) &&
+                            !string.Equals(candidate.Name, r.Name, StringComparison.OrdinalIgnoreCase))
+                        {
+                            matchedOther = candidate;
+                            om = NetworkEngine.ReadInterfaceMetric(matchedOther.IfIndex);
+                            break;
+                        }
+                    }
+                }
+
+                string extAlias = string.Empty;
+                if (bestV4 != 0 && bestV4 != l.IfIndex && bestV4 != r.IfIndex &&
+                    (matchedOther == null || bestV4 != matchedOther.IfIndex))
+                {
+                    extAlias = NetworkEngine.ResolveInterfaceAlias(bestV4, allNics);
+                }
+
+                bool priHasV6 = false;
+                bool otherHasV6 = (bestV6 != 0 && bestV6 != bestV4);
+                if (_mode == SwitchMode.Left) priHasV6 = NetworkEngine.HasDefaultIpv6Route(l.IfIndex);
+                else if (_mode == SwitchMode.Right) priHasV6 = NetworkEngine.HasDefaultIpv6Route(r.IfIndex);
+                else if (_mode == SwitchMode.Other && matchedOther != null) priHasV6 = NetworkEngine.HasDefaultIpv6Route(matchedOther.IfIndex);
 
                 if (!IsDisposed && IsHandleCreated)
                 {
@@ -2029,30 +2282,53 @@ namespace Netorious
                         BeginInvoke(new Action(delegate
                         {
                             if (!ReferenceEquals(l, _left) || !ReferenceEquals(r, _right)) return;
+                            if (fresh != null && fresh.Count > 0) _adapters = fresh;
                             _leftStatus = ls;
                             _rightStatus = rs;
+                            if (matchedOther != null)
+                            {
+                                _other = matchedOther;
+                                _cfg.OtherAlias = matchedOther.Name;
+                            }
                             if (DateTime.UtcNow >= _optimisticUntil)
                             {
+                                _actualActiveIf = bestV4;
+                                _actualV6If = bestV6;
+                                _externalActiveAlias = extAlias;
                                 _metricsValid = lm.Present && rm.Present;
                                 if (_metricsValid)
                                 {
                                     _liveLeftMetric = lm.Metric;
                                     _liveRightMetric = rm.Metric;
-                                    if (lm.Auto && rm.Auto) _mode = SwitchMode.Auto;
-                                    else _mode = (lm.Metric <= rm.Metric) ? SwitchMode.Left : SwitchMode.Right;
-                                    if (_mode != SwitchMode.Auto) _lastSide = _mode;
+                                    if (om.Present) _liveOtherMetric = om.Metric;
+
+                                    bool allAuto = lm.Auto && rm.Auto && (_other == null || !om.Present || om.Auto);
+                                    if (allAuto)
+                                    {
+                                        _mode = SwitchMode.Auto;
+                                    }
+                                    else if (_other != null && om.Present && !om.Auto && om.Metric < lm.Metric && om.Metric < rm.Metric)
+                                    {
+                                        _mode = SwitchMode.Other;
+                                    }
+                                    else
+                                    {
+                                        _mode = (lm.Metric <= rm.Metric) ? SwitchMode.Left : SwitchMode.Right;
+                                    }
+                                    if (_mode == SwitchMode.Left || _mode == SwitchMode.Right) _lastSide = _mode;
+
                                     if (_mode == SwitchMode.Auto)
                                     {
                                         _routeConflict = false;
                                     }
                                     else
                                     {
-                                        uint secIdx = _mode == SwitchMode.Left ? r.IfIndex : l.IfIndex;
-                                        string priIp = _mode == SwitchMode.Left ? ls.IpAddress : rs.IpAddress;
-                                        bool priV6 = _mode == SwitchMode.Left ? lHasV6 : rHasV6;
-                                        bool secV6 = _mode == SwitchMode.Left ? rHasV6 : lHasV6;
+                                        uint desiredIdx = (_mode == SwitchMode.Left) ? l.IfIndex
+                                            : (_mode == SwitchMode.Right ? r.IfIndex : (_other != null ? _other.IfIndex : 0));
+                                        string priIp = (_mode == SwitchMode.Left) ? ls.IpAddress
+                                            : (_mode == SwitchMode.Right ? rs.IpAddress : "up");
                                         _routeConflict = !string.IsNullOrEmpty(priIp) &&
-                                                         ((bestIf != 0 && bestIf == secIdx) || (!priV6 && secV6));
+                                                         ((bestV4 != 0 && desiredIdx != 0 && bestV4 != desiredIdx) || (!priHasV6 && otherHasV6));
                                     }
                                     UpdateTrayChecks();
                                 }
@@ -2067,73 +2343,90 @@ namespace Netorious
             }
         }
 
-        private void ApplyModeInternal(SwitchMode targetMode, AdapterInfo left, AdapterInfo right, int hi, int lo, bool quietErrors)
+        private void ApplyModeInternal(SwitchMode targetMode, AdapterInfo left, AdapterInfo right, AdapterInfo other, int hi, int lo, bool quietErrors)
         {
             try
             {
+                List<AdapterInfo> allPhysical;
+                try
+                {
+                    allPhysical = NetworkEngine.GetPhysicalAdapters();
+                    if (allPhysical.Count > 0) DisambiguateLabels(allPhysical);
+                }
+                catch
+                {
+                    allPhysical = new List<AdapterInfo>(_adapters);
+                }
+
                 if (targetMode == SwitchMode.Auto)
                 {
                     bool anyOk = false;
                     Exception autoErr = null;
-                    foreach (uint idx in new uint[] { left.IfIndex, right.IfIndex })
+                    foreach (AdapterInfo ad in allPhysical)
                     {
-                        if (idx == 0) continue;
+                        if (ad.IfIndex == 0) continue;
                         try
                         {
-                            NetworkEngine.RestoreAutoMetric(idx);
-                            NetworkEngine.NormalizeDefaultRouteMetrics(idx, true);
+                            NetworkEngine.RestoreAutoMetric(ad.IfIndex);
+                            NetworkEngine.NormalizeDefaultRouteMetrics(ad.IfIndex, true);
                             anyOk = true;
                         }
                         catch (Exception ex) { autoErr = ex; }
                     }
                     if (!anyOk) throw autoErr ?? new InvalidOperationException("No active adapter interface available to restore Auto mode.");
-                    NetworkEngine.SyncIpv6FallbackPreference(null, null, true);
+                    NetworkEngine.SyncIpv6FallbackPreference(null, allPhysical, true);
                 }
                 else
                 {
-                    AdapterInfo primary = targetMode == SwitchMode.Left ? left : right;
-                    AdapterInfo secondary = targetMode == SwitchMode.Left ? right : left;
-                    uint primaryIdx = primary.IfIndex;
-                    uint secondaryIdx = secondary.IfIndex;
-                    NetworkEngine.ApplyMetric(primaryIdx, hi);
-                    NetworkEngine.NormalizeDefaultRouteMetrics(primaryIdx, true);
+                    AdapterInfo primary = (targetMode == SwitchMode.Left) ? left
+                        : (targetMode == SwitchMode.Right ? right : other);
+                    if (primary == null || primary.IfIndex == 0)
+                        throw new InvalidOperationException("Selected adapter interface index is unavailable (adapter may be disabled).");
 
-                    int remainingPrimaryRouteMetric = NetworkEngine.ReadDefaultRouteMetric(primaryIdx);
+                    NetworkEngine.ApplyMetric(primary.IfIndex, hi);
+                    NetworkEngine.NormalizeDefaultRouteMetrics(primary.IfIndex, true);
+
+                    int remainingPrimaryRouteMetric = NetworkEngine.ReadDefaultRouteMetric(primary.IfIndex);
                     int effectiveLo = lo;
                     if (remainingPrimaryRouteMetric > 0 && effectiveLo <= hi + remainingPrimaryRouteMetric)
                     {
                         effectiveLo = hi + remainingPrimaryRouteMetric + 100;
                     }
 
-                    if (secondaryIdx != 0)
+                    foreach (AdapterInfo ad in allPhysical)
                     {
+                        if (ad.IfIndex == 0 || ad.IfIndex == primary.IfIndex) continue;
                         try
                         {
-                            NetworkEngine.ApplyMetric(secondaryIdx, effectiveLo);
-                            NetworkEngine.NormalizeDefaultRouteMetrics(secondaryIdx, false);
+                            NetworkEngine.ApplyMetric(ad.IfIndex, effectiveLo);
+                            NetworkEngine.NormalizeDefaultRouteMetrics(ad.IfIndex, false);
                         }
                         catch { }
                     }
-                    NetworkEngine.SyncIpv6FallbackPreference(primary, secondary, false);
+                    NetworkEngine.SyncIpv6FallbackPreference(primary, allPhysical, false);
                 }
                 NetworkEngine.FlushCaches();
 
                 MetricSnapshot lm = NetworkEngine.ReadInterfaceMetric(left.IfIndex);
                 MetricSnapshot rm = NetworkEngine.ReadInterfaceMetric(right.IfIndex);
-                uint bestIf = NetworkEngine.GetBestInterfaceForPublic();
-                bool lHasV6 = NetworkEngine.HasDefaultIpv6Route(left.IfIndex);
-                bool rHasV6 = NetworkEngine.HasDefaultIpv6Route(right.IfIndex);
+                MetricSnapshot om = (other != null) ? NetworkEngine.ReadInterfaceMetric(other.IfIndex) : new MetricSnapshot();
+                uint bestV4 = 0, bestV6 = 0;
+                NetworkEngine.GetBestInterfaces(out bestV4, out bestV6);
+
                 if (!IsDisposed && IsHandleCreated)
                 {
                     BeginInvoke(new Action(delegate
                     {
                         if (!ReferenceEquals(left, _left) || !ReferenceEquals(right, _right)) return;
                         _optimisticUntil = DateTime.MinValue;
+                        _actualActiveIf = bestV4;
+                        _actualV6If = bestV6;
                         _metricsValid = lm.Present && rm.Present;
                         if (_metricsValid)
                         {
                             _liveLeftMetric = lm.Metric;
                             _liveRightMetric = rm.Metric;
+                            if (om.Present) _liveOtherMetric = om.Metric;
                         }
                         if (targetMode == SwitchMode.Auto)
                         {
@@ -2141,13 +2434,14 @@ namespace Netorious
                         }
                         else
                         {
-                            uint secIdx = targetMode == SwitchMode.Left ? right.IfIndex : left.IfIndex;
-                            string priIp = targetMode == SwitchMode.Left ? _leftStatus.IpAddress : _rightStatus.IpAddress;
-                            bool priV6 = targetMode == SwitchMode.Left ? lHasV6 : rHasV6;
-                            bool secV6 = targetMode == SwitchMode.Left ? rHasV6 : lHasV6;
+                            uint desiredIdx = (targetMode == SwitchMode.Left) ? left.IfIndex
+                                : (targetMode == SwitchMode.Right ? right.IfIndex : (other != null ? other.IfIndex : 0));
+                            string priIp = (targetMode == SwitchMode.Left) ? _leftStatus.IpAddress
+                                : (targetMode == SwitchMode.Right ? _rightStatus.IpAddress : "up");
                             _routeConflict = !string.IsNullOrEmpty(priIp) &&
-                                             ((bestIf != 0 && bestIf == secIdx) || (!priV6 && secV6));
+                                             ((bestV4 != 0 && desiredIdx != 0 && bestV4 != desiredIdx) || (bestV6 != 0 && bestV6 != bestV4));
                         }
+                        UpdateTrayChecks();
                         Invalidate();
                     }));
                 }
@@ -2169,21 +2463,32 @@ namespace Netorious
 
         private void SwitchPriority(SwitchMode target)
         {
+            if (target == SwitchMode.Other)
+            {
+                if (_other != null) SwitchPriorityOther(_other);
+                return;
+            }
             _mode = target;
             if (target != SwitchMode.Auto) _lastSide = target;
             _optimisticUntil = DateTime.UtcNow.AddSeconds(4);
             _transientStatus = string.Empty;
+            _routeConflict = false;
+            _externalActiveAlias = string.Empty;
 
             if (target == SwitchMode.Left)
             {
                 _liveLeftMetric = _cfg.HighMetric;
                 _liveRightMetric = _cfg.LowMetric;
+                _liveOtherMetric = _cfg.LowMetric;
+                _actualActiveIf = _left.IfIndex;
                 _cfg.ActiveSide = "Left";
             }
             else if (target == SwitchMode.Right)
             {
                 _liveLeftMetric = _cfg.LowMetric;
                 _liveRightMetric = _cfg.HighMetric;
+                _liveOtherMetric = _cfg.LowMetric;
+                _actualActiveIf = _right.IfIndex;
                 _cfg.ActiveSide = "Right";
             }
             else
@@ -2194,12 +2499,41 @@ namespace Netorious
             UpdateTrayChecks();
             Invalidate();
 
-            AdapterInfo l = _left, r = _right;
+            AdapterInfo l = _left, r = _right, o = _other;
             int hi = _cfg.HighMetric, lo = _cfg.LowMetric;
             AppConfig snap = ConfigStore.Snapshot(_cfg);
             EnqueueWork(delegate
             {
-                ApplyModeInternal(target, l, r, hi, lo, false);
+                ApplyModeInternal(target, l, r, o, hi, lo, false);
+                ConfigStore.Save(snap);
+            });
+        }
+
+        private void SwitchPriorityOther(AdapterInfo targetOther)
+        {
+            if (targetOther == null) return;
+            _other = targetOther;
+            _cfg.OtherAlias = targetOther.Name;
+            _cfg.ActiveSide = "Other";
+            _mode = SwitchMode.Other;
+            _optimisticUntil = DateTime.UtcNow.AddSeconds(4);
+            _transientStatus = string.Empty;
+            _routeConflict = false;
+            _externalActiveAlias = string.Empty;
+            _liveLeftMetric = _cfg.LowMetric;
+            _liveRightMetric = _cfg.LowMetric;
+            _liveOtherMetric = _cfg.HighMetric;
+            _actualActiveIf = targetOther.IfIndex;
+
+            UpdateTrayChecks();
+            Invalidate();
+
+            AdapterInfo l = _left, r = _right, o = _other;
+            int hi = _cfg.HighMetric, lo = _cfg.LowMetric;
+            AppConfig snap = ConfigStore.Snapshot(_cfg);
+            EnqueueWork(delegate
+            {
+                ApplyModeInternal(SwitchMode.Other, l, r, o, hi, lo, false);
                 ConfigStore.Save(snap);
             });
         }
@@ -2276,6 +2610,7 @@ namespace Netorious
                 bool adaptersChanged = !string.Equals(_cfg.LeftAlias, dlg.SelectedLeft, StringComparison.OrdinalIgnoreCase) ||
                                        !string.Equals(_cfg.RightAlias, dlg.SelectedRight, StringComparison.OrdinalIgnoreCase);
                 bool metricsChanged = (_cfg.HighMetric != dlg.HighMetric || _cfg.LowMetric != dlg.LowMetric);
+                bool layoutChanged = (_cfg.ShowOther != dlg.ShowOther);
 
                 uint oldLeftIdx = _left != null ? _left.IfIndex : 0;
                 uint oldRightIdx = _right != null ? _right.IfIndex : 0;
@@ -2285,9 +2620,19 @@ namespace Netorious
                 _cfg.HighMetric = dlg.HighMetric;
                 _cfg.LowMetric = dlg.LowMetric;
                 _cfg.Autostart = dlg.Autostart;
+                _cfg.ShowOther = dlg.ShowOther;
 
                 _left = FindAdapter(_adapters, _cfg.LeftAlias) ?? _adapters[0];
                 _right = FindAdapter(_adapters, _cfg.RightAlias) ?? _adapters[1];
+                if (_other != null &&
+                    (string.Equals(_other.Name, _left.Name, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(_other.Name, _right.Name, StringComparison.OrdinalIgnoreCase)))
+                {
+                    _other = FirstUnusedAdapter(_adapters, _left, _right);
+                    _cfg.OtherAlias = _other != null ? _other.Name : string.Empty;
+                    if (_mode == SwitchMode.Other) { _mode = SwitchMode.Left; _cfg.ActiveSide = "Left"; }
+                }
+                if (layoutChanged) ComputeLayoutRects();
 
                 if (oldLeftIdx != 0 && oldLeftIdx != _left.IfIndex && oldLeftIdx != _right.IfIndex)
                 {
@@ -2438,7 +2783,7 @@ namespace Netorious
             Visible = false;
             try
             {
-                _tray.ShowBalloonTip(1500, "Netorious", "Minimized to tray. Double-click the icon to restore.", ToolTipIcon.Info);
+                _tray.ShowBalloonTip(1500, "Netorious", "Minimized to tray. Click the icon to restore.", ToolTipIcon.Info);
             }
             catch { }
         }
@@ -2471,6 +2816,7 @@ namespace Netorious
             if (_rLeftCard.Contains(pt)) return HitTarget.LeftCard;
             if (_rRightCard.Contains(pt)) return HitTarget.RightCard;
             if (_rAutoBtn.Contains(pt)) return HitTarget.AutoBtn;
+            if (!_rOtherBox.IsEmpty && _rOtherBox.Contains(pt)) return HitTarget.OtherBox;
             if (_rSwapBtn.Contains(pt)) return HitTarget.SwapBtn;
             if (_rDnsBtn.Contains(pt)) return HitTarget.DnsBtn;
             return HitTarget.None;
@@ -2504,6 +2850,11 @@ namespace Netorious
                     case HitTarget.LeftProps:   tip = "Open " + _left.Name + " properties"; break;
                     case HitTarget.RightProps:  tip = "Open " + _right.Name + " properties"; break;
                     case HitTarget.AutoBtn:     tip = "Restore automatic Windows metrics"; break;
+                    case HitTarget.OtherBox:
+                        tip = _other != null
+                            ? ("Other: " + _other.ShortLabel + " (" + _other.Name + ")\nClick to connect another adapter")
+                            : "Click to switch to another physical adapter";
+                        break;
                     case HitTarget.SwapBtn:     tip = "Swap Left and Right adapters"; break;
                     case HitTarget.DnsBtn:      tip = "Flush Windows DNS resolver cache"; break;
                     case HitTarget.SettingsBtn: tip = "Settings"; break;
@@ -2561,11 +2912,52 @@ namespace Netorious
                 case HitTarget.LeftProps:   OpenAdapterProperties(_left.Name); break;
                 case HitTarget.RightProps:  OpenAdapterProperties(_right.Name); break;
                 case HitTarget.AutoBtn:     SwitchPriority(SwitchMode.Auto); break;
+                case HitTarget.OtherBox:    ShowOtherMenu(); break;
                 case HitTarget.SwapBtn:     SwapAdapters(); break;
                 case HitTarget.DnsBtn:      FlushDnsNow(); break;
                 case HitTarget.SettingsBtn: OpenSettings(); break;
                 case HitTarget.MinBtn:      HideToTray(); break;
             }
+        }
+
+        private void ShowOtherMenu()
+        {
+            _otherMenu.MenuItems.Clear();
+            List<AdapterInfo> all = NetworkEngine.GetPhysicalAdapters();
+            if (all.Count > 0) DisambiguateLabels(all);
+
+            List<AdapterInfo> others = new List<AdapterInfo>();
+            foreach (AdapterInfo a in all)
+            {
+                if (string.Equals(a.Name, _left.Name, StringComparison.OrdinalIgnoreCase)) continue;
+                if (string.Equals(a.Name, _right.Name, StringComparison.OrdinalIgnoreCase)) continue;
+                others.Add(a);
+            }
+
+            if (others.Count == 0)
+            {
+                MenuItem none = new MenuItem("(No other physical adapters)");
+                none.Enabled = false;
+                _otherMenu.MenuItems.Add(none);
+            }
+            else
+            {
+                foreach (AdapterInfo a in others)
+                {
+                    AdapterInfo captured = a;
+                    bool isActual = (_actualActiveIf != 0 && _actualActiveIf == captured.IfIndex);
+                    bool isFallback = (_actualActiveIf == 0 && _mode == SwitchMode.Other && _other != null &&
+                                       string.Equals(_other.Name, captured.Name, StringComparison.OrdinalIgnoreCase));
+                    string suffix = captured.IsUp ? string.Empty : " (Disconnected)";
+                    MenuItem item = new MenuItem(captured.ShortLabel + " [" + captured.Name + "]" + suffix,
+                        delegate { SwitchPriorityOther(captured); });
+                    item.Checked = isActual || isFallback;
+                    _otherMenu.MenuItems.Add(item);
+                }
+            }
+
+            Point pt = new Point((int)_rOtherBox.Left, (int)_rOtherBox.Bottom + Px(2));
+            _otherMenu.Show(this, pt);
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -2580,22 +2972,41 @@ namespace Netorious
                 g.DrawRectangle(outerPen, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
             }
 
+            // Always highlight the truly active Windows connection rather than only intended mode
+            bool leftWin = (_actualActiveIf != 0) ? (_actualActiveIf == _left.IfIndex) : (_mode == SwitchMode.Left);
+            bool rightWin = (_actualActiveIf != 0) ? (_actualActiveIf == _right.IfIndex) : (_mode == SwitchMode.Right);
+            bool otherWin = (_actualActiveIf != 0 && !leftWin && !rightWin && _other != null && _actualActiveIf == _other.IfIndex)
+                         || (_actualActiveIf == 0 && _mode == SwitchMode.Other && _other != null);
+            bool externalWin = (_actualActiveIf != 0 && !leftWin && !rightWin && !otherWin && !string.IsNullOrEmpty(_externalActiveAlias));
+
             // Header button hover backgrounds
             DrawHeaderButtonBg(g, _rSettings, _hover == HitTarget.SettingsBtn);
             DrawHeaderButtonBg(g, _rMin, _hover == HitTarget.MinBtn);
 
             // Adapter card backgrounds, borders, hover pills, and health dots
             DrawAdapterCardShapes(g, _rLeftCard, _rLeftProps, _leftStatus,
-                _mode == SwitchMode.Left, _hover == HitTarget.LeftCard, _hover == HitTarget.LeftProps);
+                leftWin, _hover == HitTarget.LeftCard, _hover == HitTarget.LeftProps);
             DrawAdapterCardShapes(g, _rRightCard, _rRightProps, _rightStatus,
-                _mode == SwitchMode.Right, _hover == HitTarget.RightCard, _hover == HitTarget.RightProps);
+                rightWin, _hover == HitTarget.RightCard, _hover == HitTarget.RightProps);
 
             // Action pill backgrounds and borders
             DrawPillButtonBg(g, _rAutoBtn, _mode == SwitchMode.Auto, _hover == HitTarget.AutoBtn);
+            if (!_rOtherBox.IsEmpty)
+            {
+                DrawPillButtonBg(g, _rOtherBox, otherWin, _hover == HitTarget.OtherBox);
+                float sepX = _rOtherBox.Right - S(20);
+                using (Pen sepPen = new Pen(otherWin ? _theme.CardActiveBorder : _theme.CardBorder, 1f))
+                {
+                    g.DrawLine(sepPen, sepX, _rOtherBox.Top + S(6), sepX, _rOtherBox.Bottom - S(6));
+                }
+            }
             DrawPillButtonBg(g, _rSwapBtn, false, _hover == HitTarget.SwapBtn);
             DrawPillButtonBg(g, _rDnsBtn, false, _hover == HitTarget.DnsBtn);
 
-            // Compute status line before entering native GDI text pass
+            // Compute status line reflecting live active connection and any override/conflict
+            string actualName = leftWin ? _left.ShortLabel
+                              : (rightWin ? _right.ShortLabel
+                              : (otherWin && _other != null ? _other.ShortLabel : _externalActiveAlias));
             string statusText;
             Color statusColor = _theme.TextMuted;
             if (!string.IsNullOrEmpty(_transientStatus) && DateTime.UtcNow < _transientUntil)
@@ -2603,24 +3014,38 @@ namespace Netorious
                 statusText = _transientStatus;
                 statusColor = _theme.Accent;
             }
-            else if (!_metricsValid)
+            else if (!_metricsValid && _actualActiveIf == 0)
             {
                 statusText = "An adapter is disabled or unavailable";
             }
-            else if (_mode == SwitchMode.Auto)
-            {
-                statusText = string.Format("Auto mode (metrics {0} / {1})", _liveLeftMetric, _liveRightMetric);
-            }
             else if (_routeConflict)
             {
-                string secLabel = _mode == SwitchMode.Left ? _right.ShortLabel : _left.ShortLabel;
-                statusText = "Route override: Windows prefers " + secLabel;
+                string prefName = !string.IsNullOrEmpty(actualName) ? actualName
+                                : (_mode == SwitchMode.Left ? _right.ShortLabel : _left.ShortLabel);
+                statusText = "Route override: Windows prefers " + prefName;
                 statusColor = _theme.AmberDot;
+            }
+            else if (otherWin && _other != null)
+            {
+                statusText = string.Format("Active: {0}  (M:{1} | {2}/{3})", _other.ShortLabel, _liveOtherMetric, _liveLeftMetric, _liveRightMetric);
+            }
+            else if (externalWin)
+            {
+                statusText = string.Format("Active: {0}  ({1} / {2})", _externalActiveAlias, _liveLeftMetric, _liveRightMetric);
+            }
+            else if (_mode == SwitchMode.Auto)
+            {
+                statusText = !string.IsNullOrEmpty(actualName)
+                    ? string.Format("Auto: {0} active ({1} / {2})", actualName, _liveLeftMetric, _liveRightMetric)
+                    : string.Format("Auto mode (metrics {0} / {1})", _liveLeftMetric, _liveRightMetric);
+            }
+            else if (!string.IsNullOrEmpty(actualName))
+            {
+                statusText = string.Format("Priority: {0}  ({1} / {2})", actualName, _liveLeftMetric, _liveRightMetric);
             }
             else
             {
-                string activeLabel = _mode == SwitchMode.Left ? _left.ShortLabel : _right.ShortLabel;
-                statusText = string.Format("Priority: {0}  ({1} / {2})", activeLabel, _liveLeftMetric, _liveRightMetric);
+                statusText = string.Format("No active route ({0} / {1})", _liveLeftMetric, _liveRightMetric);
             }
 
             // Render all ClearType text in one batched Win32 DrawText pass (avoids GDI+ first-Font 5s stall)
@@ -2642,12 +3067,33 @@ namespace Netorious
                     Rectangle.Round(_rMin), _hover == HitTarget.MinBtn ? _theme.TextPrimary : _theme.TextMuted, fCenter);
 
                 DrawAdapterCardText(hdc, ref origFont, ref curFont, _rLeftCard, _rLeftProps, _left, _leftStatus,
-                    _mode == SwitchMode.Left, _hover == HitTarget.LeftProps, _metricsValid ? _liveLeftMetric : (int?)null);
+                    leftWin, _hover == HitTarget.LeftProps, _metricsValid ? _liveLeftMetric : (int?)null);
                 DrawAdapterCardText(hdc, ref origFont, ref curFont, _rRightCard, _rRightProps, _right, _rightStatus,
-                    _mode == SwitchMode.Right, _hover == HitTarget.RightProps, _metricsValid ? _liveRightMetric : (int?)null);
+                    rightWin, _hover == HitTarget.RightProps, _metricsValid ? _liveRightMetric : (int?)null);
 
                 DrawGdiText(hdc, ref origFont, ref curFont, _mode == SwitchMode.Auto ? _hfPillBold : _hfPill, "Auto",
                     Rectangle.Round(_rAutoBtn), _mode == SwitchMode.Auto ? _theme.Accent : _theme.TextPrimary, fCenter);
+                if (!_rOtherBox.IsEmpty)
+                {
+                    int chevW = Px(20);
+                    string otherText = (_other != null) ? ("Other: " + _other.ShortLabel) : "Other";
+                    Rectangle otherTextRect = new Rectangle(
+                        (int)_rOtherBox.Left + Px(9),
+                        (int)_rOtherBox.Top,
+                        Math.Max(Px(16), (int)_rOtherBox.Width - chevW - Px(10)),
+                        (int)_rOtherBox.Height);
+                    Rectangle otherChevRect = new Rectangle(
+                        (int)_rOtherBox.Right - chevW,
+                        (int)_rOtherBox.Top,
+                        chevW,
+                        (int)_rOtherBox.Height);
+                    DrawGdiText(hdc, ref origFont, ref curFont, otherWin ? _hfPillBold : _hfPill, otherText,
+                        otherTextRect, otherWin ? _theme.Accent : _theme.TextPrimary,
+                        NativeMethods.DT_LEFT | NativeMethods.DT_VCENTER | NativeMethods.DT_SINGLELINE | NativeMethods.DT_NOPREFIX | NativeMethods.DT_END_ELLIPSIS);
+                    DrawGdiText(hdc, ref origFont, ref curFont, _hfPill, "\u25BE",
+                        otherChevRect, otherWin ? _theme.Accent : (_hover == HitTarget.OtherBox ? _theme.TextPrimary : _theme.TextMuted),
+                        fCenter);
+                }
                 DrawGdiText(hdc, ref origFont, ref curFont, _hfPill, "\u21C4  Swap",
                     Rectangle.Round(_rSwapBtn), _theme.TextPrimary, fCenter);
                 DrawGdiText(hdc, ref origFont, ref curFont, _hfPill, "Flush DNS",
@@ -2838,6 +3284,7 @@ namespace Netorious
                 try { if (_trayIcon != null && !ReferenceEquals(_trayIcon, _appIcon)) _trayIcon.Dispose(); } catch { }
                 try { if (_appIcon != null) _appIcon.Dispose(); } catch { }
                 try { _trayMenu.Dispose(); } catch { }
+                try { _otherMenu.Dispose(); } catch { }
                 try { _toolTip.Dispose(); } catch { }
                 try { _stopEvent.Dispose(); _workSignal.Dispose(); _probeWake.Dispose(); } catch { }
             }
@@ -2870,6 +3317,32 @@ namespace Netorious
                 if (string.Equals(a.Name, name, StringComparison.OrdinalIgnoreCase)) return a;
             }
             return null;
+        }
+
+        internal static AdapterInfo FindOtherAdapter(List<AdapterInfo> list, string preferredName, AdapterInfo left, AdapterInfo right)
+        {
+            if (list == null || string.IsNullOrEmpty(preferredName)) return null;
+            foreach (AdapterInfo a in list)
+            {
+                if (left != null && string.Equals(a.Name, left.Name, StringComparison.OrdinalIgnoreCase)) continue;
+                if (right != null && string.Equals(a.Name, right.Name, StringComparison.OrdinalIgnoreCase)) continue;
+                if (string.Equals(a.Name, preferredName, StringComparison.OrdinalIgnoreCase)) return a;
+            }
+            return null;
+        }
+
+        internal static AdapterInfo FirstUnusedAdapter(List<AdapterInfo> list, AdapterInfo left, AdapterInfo right)
+        {
+            if (list == null) return null;
+            AdapterInfo fallback = null;
+            foreach (AdapterInfo a in list)
+            {
+                if (left != null && string.Equals(a.Name, left.Name, StringComparison.OrdinalIgnoreCase)) continue;
+                if (right != null && string.Equals(a.Name, right.Name, StringComparison.OrdinalIgnoreCase)) continue;
+                if (a.IsUp) return a;
+                if (fallback == null) fallback = a;
+            }
+            return fallback;
         }
     }
 

@@ -19,7 +19,7 @@ If your PC has two network connections—such as Ethernet and Wi-Fi, two ISPs, o
   - Status dot: **Green** (online), **Amber** (high latency ≥ 150 ms), **Red** (no internet), **Blue** (checking), **Grey** (no link)
   - Local IPv4 address and round-trip latency (`ms`)
   - Cumulative session/boot traffic (`↓` received / `↑` sent) and current interface metric
-- **System tray integration** — minimize to the notification area, switch priority or flush DNS straight from the tray right-click menu, and double-click to restore.
+- **System tray integration** — minimize to the notification area, click the tray icon to open the window, or right-click to switch directly to any physical adapter, switch to Auto, or flush DNS.
 - **Follows Windows theme & DPI** — adapts automatically to Windows dark or light mode (including live theme changes), uses native Windows 11 rounded corners, and scales cleanly across PerMonitorV2 DPI displays.
 - **Single-instance** — launching `Netorious.exe` while it is already running surfaces the existing window.
 
@@ -28,29 +28,31 @@ If your PC has two network connections—such as Ethernet and Wi-Fi, two ISPs, o
 ## Interface Overview
 
 ```text
-┌──────────────────────────────────────────────────────────┐
-│ NETORIOUS                                          ⚙   — │
-│                                                          │
-│  ┌──────────────────────┐    ┌──────────────────────┐    │
-│  │ Realtek 2.5G       ⚙ │    │ TP-Link Wi-Fi      ⚙ │    │
-│  │ ● 192.168.1.50  18ms │    │ ● 10.0.0.42     45ms │    │
-│  │ ↓1.54 GB ↑152MB Prim │    │ ↓210 MB ↑18 MB  9999 │    │
-│  └──────────────────────┘    └──────────────────────┘    │
-│                                                          │
-│           [ Auto ]   [ ⇄ Swap ]   [ Flush DNS ]          │
-│              Priority: Realtek 2.5G (25 / 9999)          │
-└──────────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────┐
+│ NETORIOUS                                                 ⚙   — │
+│                                                                 │
+│  ┌─────────────────────────┐     ┌─────────────────────────┐    │
+│  │ Realtek 2.5G          ⚙ │     │ TP-Link Wi-Fi         ⚙ │    │
+│  │ ● 192.168.1.50     18ms │     │ ● 10.0.0.42        45ms │    │
+│  │ ↓1.54 GB ↑152MB  Primary│     │ ↓210 MB ↑18 MB     9999 │    │
+│  └─────────────────────────┘     └─────────────────────────┘    │
+│                                                                 │
+│    [ Auto ]   [ Other: USB Teth... ▾ ]   [ ⇄ Swap ]  [Flush DNS]│
+│                 Priority: Realtek 2.5G (25 / 9999)              │
+└─────────────────────────────────────────────────────────────────┘
 ```
 
 ### Controls
 
-- **Adapter Cards**: Click a card to prioritize it. Hover to see the full Windows interface name and hardware description. Click the card's **⚙** icon to open its classic Windows **Adapter Properties** window (`ncpa.cpl`).
-- **Auto**: Restores Windows automatic metrics (`AutomaticMetric = Enabled`) on both adapters.
+- **Adapter Cards**: Click a card to prioritize it (the currently active Windows adapter is always highlighted live). Hover to see the full Windows interface name and hardware description. Click the card's **⚙** icon to open its classic Windows **Adapter Properties** window (`ncpa.cpl`).
+- **Auto**: Restores Windows automatic metrics (`AutomaticMetric = Enabled`) across physical adapters.
+- **Other ▾**: Quick dropdown switcher next to **Auto** to connect directly to a 3rd+ physical adapter (e.g., USB Tethering) without changing your main Left/Right cards (can be shown or hidden in **Settings**).
 - **⇄ Swap**: Swaps the Left and Right card positions.
 - **Flush DNS**: Clears the Windows DNS resolver cache instantly.
-- **— Minimize** (header): Hides the window to the system tray (double-click the tray icon or right-click **Show / Hide** to restore).
+- **— Minimize** (header): Hides the window to the system tray (single-click the tray icon or right-click **Show / Hide** to restore).
 - **⚙ Settings** (header):
   - Choose which two physical adapters occupy the **Left** and **Right** slots (helpful on systems with 3+ physical NICs).
+  - Toggle **Show 'Other' adapter switcher on main screen** to keep the compact 3-button layout or show the 4th **Other ▾** selector.
   - Customize **Priority** and **Secondary** metrics (defaults: `25` and `9999`).
   - Toggle **Start elevated with Windows** (creates a Task Scheduler logon task with highest privileges that starts minimized in the system tray at login without a UAC prompt).
   - Click **Exit** (bottom-left of Settings) to quit Netorious completely (also available via **Tray → Exit**).
